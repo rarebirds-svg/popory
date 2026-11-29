@@ -11,7 +11,7 @@ import zlib
 from array import array
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -516,6 +516,17 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
 
 
 
+# 자연 호흡 방식(2026-11, 기본 꺼짐). Gemini 가 한 번에 읽은 음성을 문장 조각으로 잘라 고정 무음(SENTENCE_GAP·
+# QUESTION_GAP)으로 다시 잇지 않고, 장면 안에서는 모델이 낸 호흡 그대로 쓴다. 문장 경계는 자막 시점으로만 쓴다.
+# 배경: 모든 문장 사이가 똑같은 길이의 디지털 무음이고 문장마다 페이드가 걸려 '기계적'으로 들린다는 피드백
+# (2026-11-27). 화자를 고를 때 들은 비교 도구의 소리(원고 한 번에 합성한 원본)와 영상에 나간 소리(자르고 다시
+# 이은 것)가 달랐다. **기본값은 귀로 확인한 뒤에 바꾼다** — scripts/compare_voices.py 가 두 방식을 나란히 들려준다.
+NATURAL_PACING = os.environ.get("POPORY_TTS_NATURAL", "0") == "1"
+# 자연 호흡에서 문장 사이 숨의 최소 길이(초). 0 이면 모델 호흡 그대로. 예전에 문장 사이 0.35초가 급하다는 피드백으로
+# 0.7초가 됐으므로, 모델 호흡이 급하게 들리면 0.4~0.5 로 올려 본다(짧은 숨만 늘리고 긴 숨은 그대로 둔다).
+NATURAL_MIN_PAUSE = _env_float("POPORY_TTS_NATURAL_MIN_PAUSE", 0.0, 0.0, 1.5)
+
+
 def _gaps_for(sentences: list[str], gap: float = SENTENCE_GAP,
               question_gap: float = QUESTION_GAP) -> list[float]:
     """문장 i 와 i+1 사이에 넣을 무음 길이(len = 문장 수 - 1). 물음표 종결 뒤엔 더 긴 호흡."""
@@ -690,12 +701,13 @@ def _decode_pcm(path: Path, rate: int = 24000) -> "bytes | None":
         return None
 
 
-def _snap_chunk_cuts(audio: Path, chunks: list[str], speech_dur: float,
+def _snap_chunk_cuts(audio: "Path | bytes", chunks: list[str], speech_dur: float,
                      min_pause_ms: int = SNAP_MIN_PAUSE_MS) -> "list[float] | None":
     """문장 오디오에서 자막 줄 사이 전환 시점(문장 시작 기준 초)을 숨 위치로 맞춘다.
     예상 위치(발화량 비례) 근처에 숨이 없으면 그 경계는 예상 위치 그대로 둔다.
-    장면 통째 오디오의 문장 경계를 찾을 때도 쓴다(chunks=문장, min_pause_ms 를 문장 숨 길이로)."""
-    pcm = _decode_pcm(audio)
+    장면 통째 오디오의 문장 경계를 찾을 때도 쓴다(chunks=문장, min_pause_ms 를 문장 숨 길이로).
+    audio 는 파일이거나, 이미 풀어 둔 24kHz 모노 16비트 PCM(장면 통째 오디오에서 떼어 낸 문장 구간)."""
+    pcm = audio if isinstance(audio, (bytes, bytearray)) else _decode_pcm(audio)
     if not pcm:
         return None
     pauses = gemini_tts.pause_spans(pcm, 24000, min_pause_ms)
@@ -1032,6 +1044,79 @@ def _deepen_voice(audio: Path) -> Path:
         return audio
 
 
+class _Narration(NamedTuple):
+    """한 장면의 내레이션 오디오와 자막 시점 계산에 쓰는 값들."""
+    sentences: list[str]
+    audio: Path                      # 문장 사이 호흡까지 든 장면 오디오(장면 뒤 무음은 아직 없음)
+    seg_durs: list[float]            # 문장별 길이 — 자막 구간(_spans_from_durations)의 재료
+    gaps: list[float]                # 문장 사이에 따로 넣은 무음(통째 오디오면 0 — 숨이 seg_durs 에 들어 있다)
+    speech: list[float]              # 문장별 실제 발화 길이 — 한 문장 안의 줄 전환을 나눌 때 쓴다
+    seg_audio: "list[Path | bytes]"  # 문장별 오디오(파일 또는 PCM) — 줄 전환을 숨에 맞출 때 본다. 없으면 빈 목록
+
+
+def _scene_narration(i: int, narration: str, pre: "dict[str, Any] | None", voice: str, work: Path,
+                     tts_stats: dict[str, Any]) -> _Narration:
+    """장면 i 의 내레이션 오디오를 만든다. pre 는 _gemini_scene_audio 가 미리 합성해 둔 그 장면 결과(없으면 Cloud TTS).
+
+    문장별로 합성·실측해 이어붙인다. 자막을 실제 음성 구간에 정확히 맞추기 위함
+    (글자수 비례 추정은 [pause]·속도편차로 뒤로 갈수록 어긋났다). 문장 사이엔 짧은 호흡(무음)."""
+    sentences = _split_sentences(narration) or [narration.strip() or " "]
+    seg_audios: "list[Path | bytes]" = []
+    seg_durs: list[float] = []
+    audio = work / f"{i}.wav"   # 무손실 — MP3 는 앞뒤 채움으로 실제 길이와 잰 길이가 어긋난다
+    gaps = _gaps_for(sentences)  # 질문 뒤엔 QUESTION_GAP — 자막 스팬도 같은 리스트를 쓴다
+    tts_stats["sentences"] = tts_stats.get("sentences", 0) + len(sentences)
+    if pre and "segments" in pre:
+        # 장면 단위로 합성한 뒤 무음에서 문장별로 나눈 조각 — 이후는 Cloud TTS 문장별 경로와 같다.
+        seg_audios = [_deepen_voice(p) for p in pre["segments"]]
+        seg_durs = [_duration(p) for p in seg_audios]
+        _concat_audio_with_gaps(seg_audios, gaps, audio)
+        return _Narration(sentences, audio, seg_durs, gaps, list(seg_durs), seg_audios)
+    if pre:
+        # 장면 통째 오디오 — 모델이 낸 호흡 그대로 쓴다. 자연 호흡 방식의 모든 장면과, 문장 경계를 못 찾은 장면이
+        # 여기로 온다. 자막은 문장 사이 숨에서 나눈다.
+        whole = _deepen_voice(pre["whole"])
+        _run([FFMPEG_BIN, "-y", "-i", str(whole), str(audio)])
+        total = _duration(audio)
+        w = [max(1, x) for x in pre["weights"]]
+        seg_durs = [total * x / sum(w) for x in w]
+        speech = list(seg_durs)
+        gaps = [0.0] * (len(sentences) - 1)
+        # 발화량 비례만으로는 장면 뒤로 갈수록 자막이 말과 어긋난다 — 문장 조각 정렬과 같은 방식(말빠르기
+        # 일관성 + 숨 길이)으로 문장 사이 숨을 골라 경계로 쓴다. 다음 줄은 말이 다시 시작되기 조금 전에.
+        # 자연 호흡 방식은 묶음 전체를 정렬할 때 고른 숨(cuts)을 그대로 받는다.
+        spans = pre.get("cuts")
+        pcm = _decode_pcm(audio) if len(sentences) > 1 else None
+        if spans is None and pcm:
+            spans = gemini_tts.sentence_cuts(pcm, 24000, w)
+        if spans and len(spans) == len(sentences) - 1:
+            cuts = [max(a, b - SNAP_LEAD_S) for a, b in spans]
+            bounds = [0.0, *cuts, total]
+            seg_durs = [max(0.05, bounds[k + 1] - bounds[k]) for k in range(len(sentences))]
+            # 문장의 실제 발화는 다음 숨이 시작될 때 끝난다 — 줄 전환을 나눌 땐 숨을 뺀 길이로 센다.
+            ends = [a for a, _ in spans] + [total]
+            speech = [max(0.05, ends[k] - bounds[k]) for k in range(len(sentences))]
+            if pcm:
+                seg_audios = [pcm[int(bounds[k] * 24000) * 2:int(ends[k] * 24000) * 2] for k in range(len(sentences))]
+        return _Narration(sentences, audio, seg_durs, gaps, speech, seg_audios)
+    for j, sent in enumerate(sentences):
+        # 내레이션이 빈 장면만 여기로 온다면 Gemini 이름을 Cloud TTS 에 보내지 않는다.
+        seg_bytes = _synth_cloud(sent, FALLBACK_VOICE if gemini_tts.is_gemini_voice(voice) else voice)
+        if seg_bytes:
+            seg = work / f"{i}_{j}.mp3"
+            seg.write_bytes(seg_bytes)
+        else:
+            seg = work / f"{i}_{j}.aiff"
+            _run([SAY_BIN, "-v", SAY_VOICE, "-o", str(seg), sent])
+            tts_stats["fallback"] = tts_stats.get("fallback", 0) + 1
+        seg = _to_wav(seg)        # 문장 길이를 실제 디코드 길이로 재기 위해 무손실로 푼다
+        seg = _deepen_voice(seg)  # 묵직한 중저음으로 변형(길이 보존)
+        seg_audios.append(seg)
+        seg_durs.append(_duration(seg))
+    _concat_audio_with_gaps(seg_audios, gaps, audio)
+    return _Narration(sentences, audio, seg_durs, gaps, list(seg_durs), seg_audios)
+
+
 def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
                  image_fetcher: Any = None, voice: str = "ko-KR-Chirp3-HD-Aoede",
                  portrait: bool = False,
@@ -1088,52 +1173,8 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
             images_total += 1
             if bg_bytes is None:
                 images_missing += 1
-        # 문장별로 합성·실측해 이어붙인다. 자막을 실제 음성 구간에 정확히 맞추기 위함
-        # (글자수 비례 추정은 [pause]·속도편차로 뒤로 갈수록 어긋났다). 문장 사이엔 짧은 호흡(무음).
-        sentences = _split_sentences(narration) or [narration.strip() or " "]
-        seg_audios: list[Path] = []
-        seg_durs: list[float] = []
-        audio = work / f"{i}.wav"   # 무손실 — MP3 는 앞뒤 채움으로 실제 길이와 잰 길이가 어긋난다
-        gaps = _gaps_for(sentences)  # 질문 뒤엔 QUESTION_GAP — 자막 스팬도 같은 리스트를 쓴다
-        pre = scene_audio[i] if scene_audio else None
-        tts_stats["sentences"] = tts_stats.get("sentences", 0) + len(sentences)
-        if pre and "segments" in pre:
-            # 장면 단위로 합성한 뒤 무음에서 문장별로 나눈 조각 — 이후는 Cloud TTS 문장별 경로와 같다.
-            seg_audios = [_deepen_voice(p) for p in pre["segments"]]
-            seg_durs = [_duration(p) for p in seg_audios]
-            _concat_audio_with_gaps(seg_audios, gaps, audio)
-        elif pre:
-            # 문장 경계를 못 찾은 장면 — 모델이 낸 호흡 그대로 통째로 쓰고, 자막은 발화량 비례로 나눈다.
-            whole = _deepen_voice(pre["whole"])
-            _run([FFMPEG_BIN, "-y", "-i", str(whole), str(audio)])
-            total = _duration(audio)
-            w = [max(1, x) for x in pre["weights"]]
-            seg_durs = [total * x / sum(w) for x in w]
-            gaps = [0.0] * (len(sentences) - 1)
-            # 발화량 비례만으로는 장면 뒤로 갈수록 자막이 말과 어긋난다 — 문장 조각 정렬과 같은 방식(말빠르기
-            # 일관성 + 숨 길이)으로 문장 사이 숨을 골라 경계로 쓴다. 다음 줄은 말이 다시 시작되기 조금 전에.
-            pcm = _decode_pcm(audio) if len(sentences) > 1 else None
-            spans = gemini_tts.sentence_cuts(pcm, 24000, w) if pcm else None
-            if spans and len(spans) == len(sentences) - 1:
-                cuts = [max(a, b - SNAP_LEAD_S) for a, b in spans]
-                bounds = [0.0, *cuts, total]
-                seg_durs = [max(0.05, bounds[k + 1] - bounds[k]) for k in range(len(sentences))]
-        else:
-            for j, sent in enumerate(sentences):
-                # 내레이션이 빈 장면만 여기로 온다면 Gemini 이름을 Cloud TTS 에 보내지 않는다.
-                seg_bytes = _synth_cloud(sent, FALLBACK_VOICE if gemini_tts.is_gemini_voice(voice) else voice)
-                if seg_bytes:
-                    seg = work / f"{i}_{j}.mp3"
-                    seg.write_bytes(seg_bytes)
-                else:
-                    seg = work / f"{i}_{j}.aiff"
-                    _run([SAY_BIN, "-v", SAY_VOICE, "-o", str(seg), sent])
-                    tts_stats["fallback"] = tts_stats.get("fallback", 0) + 1
-                seg = _to_wav(seg)        # 문장 길이를 실제 디코드 길이로 재기 위해 무손실로 푼다
-                seg = _deepen_voice(seg)  # 묵직한 중저음으로 변형(길이 보존)
-                seg_audios.append(seg)
-                seg_durs.append(_duration(seg))
-            _concat_audio_with_gaps(seg_audios, gaps, audio)
+        nar = _scene_narration(i, narration, scene_audio[i] if scene_audio else None, voice, work, tts_stats)
+        sentences, audio, seg_durs, gaps = nar.sentences, nar.audio, nar.seg_durs, nar.gaps
         # 챕터(상단 헤드라인)가 바뀌는 장면 경계엔 문장 사이보다 긴 호흡을 둔다(마지막 장면 뒤엔
         # 불필요). 무음은 클립에 포함되므로 dur·clip_durations에 반영돼 cue 오프셋이 자동 정합.
         # 장면 전환 크로스페이드(XFADE_TD)가 이 무음 끝을 살짝 먹어 실제 정적은 조금 짧게 들린다.
@@ -1169,9 +1210,9 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
         for k, (st, en) in enumerate(spans):
             chunks = _wrap_chunks(sentences[k], sub_wrap)
             # 줄이 여럿이면 전환 시점을 그 문장 오디오의 실제 숨에 맞춘다(문장별 조각이 있을 때만).
-            cuts = (_snap_chunk_cuts(seg_audios[k], chunks, seg_durs[k])
-                    if len(chunks) > 1 and k < len(seg_audios) else None)
-            for chunk, (cst, cen) in zip(chunks, _chunk_spans(chunks, st, seg_durs[k], en, cuts)):
+            cuts = (_snap_chunk_cuts(nar.seg_audio[k], chunks, nar.speech[k])
+                    if len(chunks) > 1 and k < len(nar.seg_audio) else None)
+            for chunk, (cst, cen) in zip(chunks, _chunk_spans(chunks, st, nar.speech[k], en, cuts)):
                 sub_png = work / f"sub_{i}_{n}.png"
                 _render_subtitle_png(chunk, sub_png, portrait=portrait)
                 inputs += ["-loop", "1", "-i", str(sub_png)]
@@ -1238,7 +1279,9 @@ def _match_voice(pcm: bytes, rate: int, af: str, work: Path, tag: str) -> bytes:
 
 
 def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
-                        tts_stats: dict[str, Any]) -> "list[dict[str, Any] | None] | None":
+                        tts_stats: dict[str, Any], *, natural: "bool | None" = None,
+                        min_pause: "float | None" = None, match: "bool | None" = None,
+                        request: "dict[str, Any] | None" = None) -> "list[dict[str, Any] | None] | None":
     """장면 내레이션을 Gemini 로 합성해 장면별·문장별 WAV 조각으로 나눠 둔다.
 
     목소리는 요청마다 미세하게 달라지므로(화자 이름만 고정되고 소리는 매번 새로 생성된다) 연속한 장면을 묶어
@@ -1247,7 +1290,14 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
     묶음 오디오의 숨에서 문장 경계를 되찾아 장면별로 나눈다(gemini_tts.split_chunk — 문장 조각의 말빠르기가
     주변과 맞는지로 고른다). 장면 사이는 빈 줄로 넘겨 모델이 문단 호흡을 둔다. 말빠르기가 주변과 크게 다른
     조각이 있는 장면만 따로 다시 합성하고, 그래도 안 되면 장면 통째로 쓴다.
-    상한 초과가 예상되거나 합성이 실패하면 None(영상 전체를 무료 음성으로) — 이유는 tts_stats 에."""
+    상한 초과가 예상되거나 합성이 실패하면 None(영상 전체를 무료 음성으로) — 이유는 tts_stats 에.
+
+    natural(None 이면 NATURAL_PACING)이면 문장 조각으로 자르지 않는다 — 묶음 오디오를 장면 경계에서만 나누고
+    장면 안은 모델이 낸 호흡 그대로 둔다(gemini_tts.split_scenes). 문장 경계는 자막 시점("cuts")으로만 넘긴다.
+    min_pause·match·request(synthesize_scene 에 그대로 넘길 요청 형식 인자)는 비교 도구가 조건을 바꿔 들을 때만 준다."""
+    natural = NATURAL_PACING if natural is None else natural
+    min_pause = NATURAL_MIN_PAUSE if min_pause is None else min_pause
+    match = gemini_tts.MATCH_ENABLED if match is None else match
     texts: list[str] = []
     weights: list[list[int]] = []
     for sc in scenes:
@@ -1276,9 +1326,17 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
         raw[i] = ([whole[0] if whole else pcm], rate, True)
         tts_stats["split_fallback_scenes"] = tts_stats.get("split_fallback_scenes", 0) + 1
 
+    cuts_by_scene: "dict[int, list[tuple[float, float]]]" = {}   # 자연 호흡 방식 — 장면 오디오 안의 문장 사이 숨
+
+    def save_natural(i: int, pcm: bytes, rate: int, cuts: "list[tuple[float, float]] | None") -> None:
+        if cuts is not None and len(cuts) == len(weights[i]) - 1:
+            pcm, cuts = gemini_tts.stretch_pauses(pcm, rate, cuts, min_pause)
+            cuts_by_scene[i] = cuts
+        raw[i] = ([pcm], rate, True)
+
     def synth(grp: list[int]) -> tuple[bytes, int]:
         nonlocal requests_made
-        pcm, rate = gemini_tts.synthesize_scene("\n\n".join(texts[i] for i in grp), voice)
+        pcm, rate = gemini_tts.synthesize_scene("\n\n".join(texts[i] for i in grp), voice, **(request or {}))
         requests_made += 1
         # 응답 원본을 남긴다 — 모델의 자연 숨 길이·장면별 목소리를 나중에 요청 없이 다시 잴 수 있게(작업 폴더라 곧 지워진다)
         try:
@@ -1290,6 +1348,20 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
     try:
         for grp in chunks:
             pcm, rate = synth(grp)
+            if natural:
+                scene_parts = gemini_tts.split_scenes(pcm, rate, [weights[i] for i in grp], align)
+                for i, part in zip(grp, scene_parts or [None] * len(grp)):
+                    if part is not None:
+                        save_natural(i, part[0], rate, part[1])
+                        continue
+                    # 이 장면의 경계를 믿을 수 없다(문장 중간에서 장면이 갈릴 수 있다) — 그 장면만 다시 합성해
+                    # 통째로 쓴다. 한 장면짜리 오디오는 앞뒤 끝이 곧 장면 경계라 잘못 자를 일이 없다.
+                    tts_stats["rechunked_scenes"] = tts_stats.get("rechunked_scenes", 0) + 1
+                    pcm1, rate1 = synth([i])
+                    trimmed = gemini_tts.split_sentences(pcm1, rate1, [sum(weights[i])])
+                    pcm1 = trimmed[0] if trimmed else pcm1
+                    save_natural(i, pcm1, rate1, gemini_tts.sentence_cuts(pcm1, rate1, weights[i]))
+                continue
             parts = gemini_tts.split_chunk(pcm, rate, [weights[i] for i in grp], align)
             if parts is None:
                 # 숨이 문장 수보다 적어 정렬 자체가 안 된다 — 장면마다 다시 합성한다
@@ -1313,13 +1385,18 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
     tts_stats["gemini_requests"] = requests_made
     if align:
         tts_stats["align"] = align
-    if gemini_tts.MATCH_ENABLED:
+    if natural:
+        tts_stats["pacing"] = "natural"
+    if match:
         raw = _match_scenes(raw, weights, work, tts_stats)
     for i, (pieces, rate, whole) in raw.items():
         if whole:
             path = work / f"g{i}.wav"
             gemini_tts.write_wav(pieces[0], rate, path)
             out[i] = {"whole": path, "weights": weights[i]}
+            # 장면 보정(_match_scenes)은 길이를 바꾸지 않으므로 숨 위치는 그대로 맞는다.
+            if i in cuts_by_scene:
+                out[i]["cuts"] = cuts_by_scene[i]
             continue
         paths = []
         for j, piece in enumerate(pieces):
@@ -1520,6 +1597,11 @@ def tts_meta(voice: str, stats: "dict[str, Any]") -> dict[str, Any]:
         meta["sync"] = stats["sync"]
     if stats.get("align"):
         meta["align"] = stats["align"]
+    if gemini:
+        # 어떤 방식으로 만든 영상인지 — 방식(요청 형식·자연 호흡)을 바꾼 경계에서 영상끼리 견줄 수 있게 남긴다.
+        meta["request_format"] = gemini_tts.REQUEST_FORMAT
+        if stats.get("pacing"):
+            meta["pacing"] = str(stats["pacing"])
     return meta
 
 

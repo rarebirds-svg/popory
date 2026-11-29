@@ -99,6 +99,18 @@ def _gemini_rows() -> list[dict]:
         _row("묶음 계획 낭독 속도", f"{g.PLAN_CHARS_PER_SEC:g}자/초", "8자/초", "POPORY_GEMINI_TTS_PLAN_CPS",
              "묶음 길이를 어림하는 속도(공백·부호 포함 글자). 예산 추정은 보수적인 5.3자/초를 따로 쓴다 — 예전엔 그 값으로 "
              "묶음을 나눠 9분 롱폼이 3요청이 됐다."),
+        _row("요청 형식", {"notes": "연출 지시문 + 대본(현행)", "structured": "대본만 + 짧은 연출(3.8 권장)"}.get(
+                 g.REQUEST_FORMAT, g.REQUEST_FORMAT), "연출 지시문 + 대본(현행)", "POPORY_GEMINI_TTS_FORMAT",
+             "structured 는 대본을 글자 그대로 장면마다 따로 보내고 연출은 한 줄만 붙인다. Gemini 3.8 문서는 긴 연출 지시문과 "
+             "'목소리를 유지하라'는 문구를 목소리 흔들림의 가장 흔한 원인으로 꼽는다. 비교 도구로 들어 본 뒤 바꾼다."),
+        _row("남성 음성", options.VOICE["male"], options.DEFAULT_MALE_VOICE, "POPORY_TTS_MALE_VOICE",
+             "'모델/화자' 형식. 화자 자리에 설계 음성 ID(voice_…)를 넣으면 매 요청이 같은 음성 기준을 따라 덜 흔들린다."),
+        _row("문장 사이 호흡", "모델 호흡 그대로(자연 호흡)" if video.NATURAL_PACING else "잘라서 고정 무음으로 다시 잇기(현행)",
+             "잘라서 고정 무음으로 다시 잇기(현행)", "POPORY_TTS_NATURAL",
+             "1 이면 Gemini 가 읽은 음성을 문장 조각으로 자르지 않고 장면 안에서는 그대로 쓴다(문장 경계는 자막 시점으로만). "
+             "비교 도구로 들어 본 뒤 바꾼다."),
+        _row("자연 호흡 최소 숨", f"{video.NATURAL_MIN_PAUSE:g}초", "0초", "POPORY_TTS_NATURAL_MIN_PAUSE",
+             "자연 호흡일 때 문장 사이 숨이 이보다 짧으면 이 길이로 늘린다(긴 숨은 그대로). 0 이면 손대지 않는다."),
         _row("장면마다 목소리 맞추기", _on_off(g.MATCH_ENABLED), "켜짐", "POPORY_GEMINI_TTS_MATCH",
              "Gemini 는 한 요청 안에서도 장면(문단)이 바뀔 때마다 음역대·밝기·음량을 바꿔 읽는다. 장면마다 재서 "
              "영상 전체 장면의 중앙값에 맞춘다(장면 안의 억양은 그대로)."),

@@ -1579,3 +1579,115 @@ def test_sentence_gap_default_is_unchanged_and_chapter_gap_follows():
     import os
     assert "POPORY_SENTENCE_GAP" not in os.environ
     assert _video.SENTENCE_GAP == 0.7 and _video.CHAPTER_GAP == 2 * _video.SENTENCE_GAP
+
+
+# --- 자연 호흡 방식: 문장 조각으로 자르지 않고 장면 안은 모델 호흡 그대로 ---
+
+def test_render_video_natural_pacing_keeps_scene_audio_whole(monkeypatch, tmp_path):
+    from popory_content import video, gemini_tts
+    _gemini_stub(monkeypatch, tmp_path, video, gemini_tts)
+    monkeypatch.setattr(video, "NATURAL_PACING", True)
+    calls = []
+    monkeypatch.setattr(gemini_tts, "synthesize_scene", _fake_gemini(calls))
+    stats = {}
+    scenes = [{"caption": "a", "narration": "첫 문장입니다. 두 번째 문장이죠."},
+              {"caption": "b", "narration": "다음 장면 첫 문장. 그리고 끝 문장."}]
+    _, _, _, cues = video.render_video(scenes, job_id="gemini_natural", voice="gemini-3.8-flash-tts/Iapetus",
+                                       tts_stats=stats)
+    assert len(calls) == 1 and stats["gemini_requests"] == 1 and "rechunked_scenes" not in stats
+    assert stats["pacing"] == "natural" and len(cues) == 4      # 자막은 그대로 문장 단위
+    work = video.TMP / "video_gemini_natural"
+    assert (work / "g0.wav").exists() and (work / "g1.wav").exists()
+    assert not (work / "g0_0.wav").exists()                      # 문장 조각으로 자르지 않았다
+    assert video.tts_meta("gemini-3.8-flash-tts/Iapetus", stats)["pacing"] == "natural"
+
+
+def test_default_pacing_is_unchanged_until_chosen_by_ear():
+    from popory_content import video
+    assert video.NATURAL_PACING is False and video.NATURAL_MIN_PAUSE == 0.0
+
+
+def test_gemini_scene_audio_natural_carries_cuts_and_stretches_short_breaths(monkeypatch, tmp_path):
+    import wave
+    from popory_content import video, gemini_tts
+    monkeypatch.setattr(gemini_tts, "LEDGER", tmp_path / "ledger.json")
+    monkeypatch.setattr(gemini_tts, "synthesize_scene", _fake_gemini([]))
+    scenes = [{"caption": "a", "narration": "첫 문장입니다. 두 번째 문장이죠."},
+              {"caption": "b", "narration": "다음 장면 첫 문장. 그리고 끝 문장."}]
+
+    def run(tag, min_pause):
+        work = tmp_path / tag
+        work.mkdir()
+        out = video._gemini_scene_audio(scenes, "gemini-3.8-flash-tts/Iapetus", work, {}, natural=True,
+                                        min_pause=min_pause, match=False)
+        secs = []
+        for o in out:
+            with wave.open(str(o["whole"])) as w:
+                secs.append(w.getnframes() / w.getframerate())
+        return out, secs
+
+    plain, secs0 = run("plain", 0.0)
+    assert all("cuts" in o and len(o["cuts"]) == 1 for o in plain)
+    a, b = plain[0]["cuts"][0]
+    assert b - a == pytest.approx(0.4, abs=0.03)                 # 가짜 합성기의 문장 사이 숨 0.4초 그대로
+    stretched, secs1 = run("stretched", 0.7)
+    a, b = stretched[0]["cuts"][0]
+    assert b - a == pytest.approx(0.7, abs=0.03)                 # 짧은 숨만 최소 길이로
+    assert secs1[0] - secs0[0] == pytest.approx(0.3, abs=0.03)
+
+
+def test_gemini_scene_audio_natural_resynthesizes_scene_when_boundary_is_unsure(monkeypatch, tmp_path):
+    from popory_content import video, gemini_tts
+    monkeypatch.setattr(gemini_tts, "LEDGER", tmp_path / "ledger.json")
+    calls = []
+
+    def synth(text, voice):
+        calls.append(text)
+        if "\n\n" in text:                          # 묶음 오디오는 숨이 하나도 없다 → 장면 경계를 못 찾음
+            return _pcm_with_pauses(parts=(3.0,)), 24000
+        return _fake_gemini([])(text, voice)
+
+    monkeypatch.setattr(gemini_tts, "synthesize_scene", synth)
+    stats = {}
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다."}, {"caption": "b", "narration": "셋입니다. 넷이죠."}]
+    out = video._gemini_scene_audio(scenes, "gemini-3.8-flash-tts/Iapetus", tmp_path, stats, natural=True, match=False)
+    assert len(calls) == 3 and stats["rechunked_scenes"] == 2
+    assert all(o and "whole" in o and len(o["cuts"]) == 1 for o in out)   # 다시 합성한 장면도 통째 + 자막용 숨
+
+
+def test_gemini_scene_audio_passes_request_format_only_when_given(monkeypatch, tmp_path):
+    from popory_content import video, gemini_tts
+    monkeypatch.setattr(gemini_tts, "LEDGER", tmp_path / "ledger.json")
+    seen = []
+
+    def synth(text, voice, **kw):
+        seen.append(kw)
+        return _fake_gemini([])(text, voice)
+
+    monkeypatch.setattr(gemini_tts, "synthesize_scene", synth)
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다."}]
+    video._gemini_scene_audio(scenes, "gemini-3.8-flash-tts/Iapetus", tmp_path, {}, match=False)
+    video._gemini_scene_audio(scenes, "gemini-3.8-flash-tts/Iapetus", tmp_path, {}, match=False,
+                              request={"fmt": "structured", "turn_style": ""})
+    assert seen == [{}, {"fmt": "structured", "turn_style": ""}]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg 필요")
+def test_scene_narration_whole_audio_uses_given_cuts_for_subtitles(tmp_path):
+    import math
+    from array import array
+    from popory_content import video, gemini_tts
+    rate = 24000
+    tone = lambda sec: [int(8000 * math.sin(2 * math.pi * 220 * t / rate)) for t in range(int(rate * sec))]
+    pcm = array("h", tone(1.0) + [0] * int(rate * 0.4) + tone(1.2)).tobytes()
+    whole = tmp_path / "g0.wav"
+    gemini_tts.write_wav(pcm, rate, whole)
+    pre = {"whole": whole, "weights": [20, 24], "cuts": [(1.0, 1.4)]}
+    nar = video._scene_narration(0, "첫 문장입니다. 둘째 문장입니다.", pre, "gemini-3.8-flash-tts/Iapetus", tmp_path, {})
+    assert video._duration(nar.audio) == pytest.approx(2.6, abs=0.02)      # 숨까지 그대로 이어진 오디오
+    assert nar.gaps == [0.0]                                               # 따로 넣는 무음이 없다
+    # 다음 문장 자막은 말이 다시 시작되기 0.08초 전에 — 문장 길이에 숨이 들어 있다
+    assert nar.seg_durs == pytest.approx([1.32, 1.28], abs=0.02)
+    # 줄 전환은 숨을 뺀 실제 발화 길이로 나눈다
+    assert nar.speech == pytest.approx([1.0, 1.28], abs=0.02)
+    assert [len(x) / 2 / rate for x in nar.seg_audio] == pytest.approx([1.0, 1.28], abs=0.02)

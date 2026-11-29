@@ -424,3 +424,183 @@ def test_split_chunk_reports_worst_rate_ratios_for_diagnosis():
     stats = {}
     g.split_chunk(pcm, 24000, [[25, 27], [26, 30, 25]], stats)
     assert stats["min_ratio"] < 0.65 and stats["max_ratio"] >= 1.0      # 0.3초짜리 30자 문장이 가장 벗어난다
+
+
+# --- 요청 형식(Gemini 3.8 권장) · 응답 오디오 해석 · 설계 음성 ---
+
+def test_structured_payload_keeps_transcript_verbatim_one_part_per_scene():
+    body = g.payload("첫 장면입니다.\n\n둘째 장면입니다.", "Iapetus", fmt="structured", turn_style="calm")
+    parts = body["contents"][0]["parts"]
+    # 연출 지시문이 대본에 섞이지 않는다 — 문서가 목소리 흔들림의 원인으로 꼽는 형식을 피한다
+    assert [p["text"] for p in parts] == ["첫 장면입니다.", "둘째 장면입니다."]
+    assert all(p["speech_metadata"] == {"style": "calm"} for p in parts)
+    assert body["generationConfig"]["speechConfig"]["voiceConfig"] == {"voice": "Iapetus"}
+
+
+def test_structured_payload_omits_empty_style_and_default_format_is_unchanged(monkeypatch):
+    body = g.payload("대본입니다.", "voice_abc", fmt="structured", turn_style="")
+    assert body["contents"][0]["parts"] == [{"text": "대본입니다."}]
+    assert g.REQUEST_FORMAT == "notes"                       # 귀로 확인하기 전까지 기본은 현행 형식
+    assert "DIRECTOR'S NOTES" in g.payload("대본", "Iapetus")["contents"][0]["parts"][0]["text"]
+
+
+def test_custom_voice_id_goes_to_voice_field_even_in_notes_format():
+    cfg = g.payload("대본", "voice_abc123", style="calm")["generationConfig"]["speechConfig"]["voiceConfig"]
+    assert cfg == {"voice": "voice_abc123"}                  # 설계 음성은 prebuiltVoiceConfig 로 못 보낸다
+
+
+def test_dialogue_payload_has_one_part_per_turn_with_speaker():
+    body = g.dialogue_payload([("진행", "오늘 책은요."), ("손님", "궁금하네요.")],
+                              {"진행": "Iapetus", "손님": "Aoede"}, styles={"손님": "curious"})
+    parts = body["contents"][0]["parts"]
+    assert parts[0] == {"text": "오늘 책은요.", "speech_metadata": {"speaker": "진행"}}
+    assert parts[1]["speech_metadata"] == {"speaker": "손님", "style": "curious"}
+    cfgs = body["generationConfig"]["speechConfig"]["multiSpeakerVoiceConfig"]["speakerVoiceConfigs"]
+    assert [c["speaker"] for c in cfgs] == ["진행", "손님"]
+    assert cfgs[1]["voiceConfig"] == {"prebuiltVoiceConfig": {"voiceName": "Aoede"}}
+
+
+def _wav(pcm: bytes, rate=24000, data_size=None, extra=b""):
+    fmt = (b"fmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + (1).to_bytes(2, "little")
+           + rate.to_bytes(4, "little") + (rate * 2).to_bytes(4, "little") + (2).to_bytes(2, "little")
+           + (16).to_bytes(2, "little"))
+    size = len(pcm) if data_size is None else data_size
+    body = b"WAVE" + fmt + extra + b"data" + size.to_bytes(4, "little") + pcm
+    return b"RIFF" + (len(body)).to_bytes(4, "little") + body
+
+
+def _inline(data: bytes, mime=""):
+    return {"inlineData": {"data": base64.b64encode(data).decode(), "mimeType": mime}}
+
+
+def test_decode_audio_strips_wav_header():
+    pcm = b"\x01\x02" * 1000
+    # 3.8 TTS 는 RIFF 머리가 붙은 WAV 를 준다 — 머리를 소리로 읽으면 요청마다 맨 앞에 '틱' 이 생긴다
+    assert g.decode_audio([_inline(_wav(pcm, rate=22050))]) == (pcm, 22050)
+    # 스트리밍으로 만든 WAV 는 길이 칸이 0 이거나 0xFFFFFFFF 다 — 끝까지 읽는다
+    assert g.decode_audio([_inline(_wav(pcm, data_size=0xFFFFFFFF))]) == (pcm, 24000)
+    assert g.decode_audio([_inline(_wav(pcm, data_size=0))]) == (pcm, 24000)
+    # 다른 청크(LIST)가 끼어 있어도 data 청크를 찾는다
+    lst = b"LIST" + (4).to_bytes(4, "little") + b"INFO"
+    assert g.decode_audio([_inline(_wav(pcm, extra=lst))]) == (pcm, 24000)
+
+
+def test_decode_audio_reads_raw_pcm_and_joins_parts():
+    a, b = b"\x01\x00" * 10, b"\x02\x00" * 10
+    mime = "audio/L16;codec=pcm;rate=24000"
+    assert g.decode_audio([_inline(a, mime)]) == (a, 24000)
+    assert g.decode_audio([{"text": "x"}, _inline(a, mime), _inline(b, mime)]) == (a + b, 24000)
+    with pytest.raises(ValueError):
+        g.decode_audio([{"text": "오디오 없음"}])
+
+
+def test_synthesize_scene_accepts_wav_response_and_structured_format(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    pcm = b"\x00\x01" * 24000
+    seen = {}
+
+    class R:
+        status_code, text = 200, ""
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [_inline(_wav(pcm), "audio/wav")]}}]}
+
+    monkeypatch.setattr(g.requests, "post", lambda url, params=None, json=None, timeout=None: seen.update(body=json) or R())
+    out, rate = g.synthesize_scene("하나.\n\n둘.", "gemini-3.8-flash-tts/Iapetus", fmt="structured")
+    assert out == pcm and rate == 24000
+    assert len(seen["body"]["contents"][0]["parts"]) == 2
+    assert g.usage()["month_seconds"] == pytest.approx(1.0)   # 머리 44바이트를 길이에 넣지 않는다
+
+
+def test_design_voice_returns_id_and_preview(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    pcm = b"\x05\x00" * 100
+    seen = {}
+
+    class R:
+        status_code, text = 200, ""
+
+        def json(self):
+            return {"id": "voice_abc", "sample_audio": {"mime_type": "audio/wav",
+                                                        "data": base64.b64encode(_wav(pcm)).decode()}}
+
+    def post(url, headers=None, json=None, timeout=None):
+        seen.update(url=url, headers=headers, body=json)
+        return R()
+
+    monkeypatch.setattr(g.requests, "post", post)
+    vid, sample = g.design_voice("차분한 40대 남성 내레이터", "포포리 내레이터")
+    assert vid == "voice_abc" and sample == (pcm, 24000)
+    assert seen["url"].endswith("/v1beta/voices") and seen["headers"] == {"x-goog-api-key": "k"}
+    v = seen["body"]["voice"]
+    assert seen["body"]["store"] is True and v["type"] == "prompted" and v["language_code"] == "ko-KR"
+    assert v["prompted"] == {"input": "차분한 40대 남성 내레이터"}
+
+
+def test_design_voice_explains_failure(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+
+    class R:
+        status_code, text = 403, "denied"
+
+    monkeypatch.setattr(g.requests, "post", lambda *a, **k: R())
+    with pytest.raises(g.GeminiTTSError, match="403"):
+        g.design_voice("x", "y")
+
+
+# --- 자연 호흡: 장면 경계에서만 나누고 장면 안은 그대로 ---
+
+def test_split_scenes_keeps_model_pauses_inside_scene():
+    # 장면 1 = 문장 2개(사이 숨 0.3초), 장면 2 = 문장 2개(사이 숨 0.5초), 장면 사이 숨 0.8초
+    rate = 24000
+    tone = lambda sec: [int(8000 * math.sin(2 * math.pi * 220 * t / rate)) for t in range(int(rate * sec))]
+    sil = lambda sec: [0] * int(rate * sec)
+    a = array("h", sil(0.1) + tone(0.8) + sil(0.3) + tone(0.6) + sil(0.8) + tone(0.7) + sil(0.5) + tone(0.9) + sil(0.1))
+    out = g.split_scenes(a.tobytes(), rate, [[20, 15], [18, 22]])
+    assert out is not None and all(o is not None for o in out)
+    (pcm1, cuts1), (pcm2, cuts2) = out
+    # 장면 오디오는 문장 사이 숨까지 이어진 한 덩어리다(0.8 + 0.3 + 0.6, 앞 여유 40ms)
+    assert len(pcm1) / 2 / rate == pytest.approx(0.8 + 0.3 + 0.6 + 0.04, abs=0.03)
+    assert len(pcm2) / 2 / rate == pytest.approx(0.7 + 0.5 + 0.9 + 0.04, abs=0.03)
+    # 숨 위치는 장면 오디오 처음 기준 — 자막을 바꿀 시점으로 쓴다
+    assert cuts1 == [pytest.approx((0.84, 1.14), abs=0.03)]
+    assert cuts2 == [pytest.approx((0.7, 1.2), abs=0.03)]
+    # 숨 구간의 소리는 그대로 무음이고, 그 뒤 문장은 잘리지 않았다
+    s1 = array("h"); s1.frombytes(pcm1)
+    assert max(abs(x) for x in s1[int(0.95 * rate):int(1.05 * rate)]) == 0
+    assert max(abs(x) for x in s1[int(1.3 * rate):int(1.5 * rate)]) > 1000
+
+
+def test_split_scenes_flags_scene_with_implausible_alignment():
+    # 둘째 장면의 첫 문장이 원고 분량에 비해 터무니없이 짧다 — 문장을 건너뛰었을 수 있어 경계를 믿지 않는다
+    pcm = _pcm([1.0, 1.0, 0.2, 2.2])
+    out = g.split_scenes(pcm, 24000, [[25, 25], [40, 12]])
+    assert out is not None and out[0] is not None and out[1] is None
+    assert g.split_scenes(_pcm([2.0]), 24000, [[10, 10], [10]]) is None      # 숨이 모자라 정렬 자체가 안 됨
+
+
+def test_split_chunk_still_matches_previous_behaviour():
+    # 정렬 공통화 뒤에도 문장 조각 분할 결과는 같다
+    pcm = _pcm([0.8, 0.5, 1.2, 0.7])
+    parts = g.split_chunk(pcm, 24000, [[20, 12], [30, 18]])
+    assert [len(sc) for sc in parts] == [2, 2]
+    secs = [len(p) / 2 / 24000 for sc in parts for p in sc]
+    assert secs == pytest.approx([0.84, 0.5, 1.2, 0.74], abs=0.03)
+
+
+def test_stretch_pauses_only_lengthens_short_breaths():
+    rate = 24000
+    tone = lambda sec: [int(8000 * math.sin(2 * math.pi * 220 * t / rate)) for t in range(int(rate * sec))]
+    sil = lambda sec: [0] * int(rate * sec)
+    a = array("h", tone(1.0) + sil(0.2) + tone(1.0) + sil(0.9) + tone(1.0))
+    cuts = [(1.0, 1.2), (2.2, 3.1)]
+    out, moved = g.stretch_pauses(a.tobytes(), rate, cuts, 0.5)
+    # 짧은 숨(0.2초)만 0.5초로 늘고, 긴 숨(0.9초)은 그대로 — 간격이 전부 같아지면 다시 기계적으로 들린다
+    assert len(out) / 2 / rate == pytest.approx(4.1 + 0.3, abs=0.01)
+    assert moved[0] == pytest.approx((1.0, 1.5), abs=0.01)
+    assert moved[1] == pytest.approx((2.5, 3.4), abs=0.01)
+    s = array("h"); s.frombytes(out)
+    assert max(abs(x) for x in s[int(1.05 * rate):int(1.45 * rate)]) == 0     # 늘어난 숨은 무음
+    assert max(abs(x) for x in s[int(1.6 * rate):int(2.4 * rate)]) > 1000     # 뒤 문장은 그대로 밀려났다
+    same, same_cuts = g.stretch_pauses(a.tobytes(), rate, cuts, 0.0)
+    assert same == a.tobytes() and same_cuts == cuts                          # 0 이면 손대지 않는다
