@@ -113,7 +113,7 @@ def test_image_to_video_submits_polls_and_downloads(monkeypatch):
         return _R(data={"name": "models/veo/operations/op1"})
 
     states = [{"done": False}, {"done": True, "response": {"generateVideoResponse": {
-        "generatedSamples": [{"video": {"uri": "https://files.example/v.mp4"}}]}}}]
+        "generatedSamples": [{"video": {"uri": "https://generativelanguage.googleapis.com/v1beta/files/v:download"}}]}}}]
 
     def get(url, headers=None, timeout=None, allow_redirects=None):
         seen["gets"].append(url)
@@ -131,7 +131,40 @@ def test_image_to_video_submits_polls_and_downloads(monkeypatch):
     assert inst["prompt"] == "slow push-in"
     assert inst["image"] == {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"IMG").decode()}}
     assert seen["body"]["parameters"] == {"aspectRatio": "9:16", "durationSeconds": 6, "resolution": "720p"}
-    assert seen["gets"][-1] == "https://files.example/v.mp4"
+    assert seen["gets"][-1] == "https://generativelanguage.googleapis.com/v1beta/files/v:download"
+
+
+class _Redirect(_R):
+    def __init__(self, location):
+        super().__init__(status=302)
+        self.headers = {"Location": location}
+
+
+def test_video_download_never_sends_the_key_to_another_host(monkeypatch):
+    # 내려받을 주소는 응답 본문에서 온 값이다 — Google API 호스트가 아니면 받지 않고, 리다이렉트로 다른 호스트에
+    # 넘어가면 키를 뺀다(requests 는 Authorization 만 떼고 x-goog-api-key 는 그대로 넘긴다).
+    headers = {"x-goog-api-key": "SECRET"}
+    with pytest.raises(ip.ImageProviderError, match="Google API"):
+        ip._download_google("https://evil.example/v.mp4", headers, "veo")
+    with pytest.raises(ip.ImageProviderError, match="Google API"):
+        ip._download_google("http://generativelanguage.googleapis.com/v.mp4", headers, "veo")
+    with pytest.raises(ip.ImageProviderError, match="Google API"):
+        ip._download_google("https://googleapis.com.evil.example/v.mp4", headers, "veo")
+    seen = []
+
+    def get(url, headers=None, timeout=None, allow_redirects=None):
+        seen.append((url, headers, allow_redirects))
+        if "googleapis.com" in url:
+            return _Redirect("https://storage.example/signed/v.mp4")
+        return _R(content=b"MP4")
+
+    monkeypatch.setattr(ip.requests, "get", get)
+    assert ip._download_google("https://generativelanguage.googleapis.com/f:download", headers, "veo") == b"MP4"
+    assert seen[0] == ("https://generativelanguage.googleapis.com/f:download", headers, False)
+    assert seen[1] == ("https://storage.example/signed/v.mp4", None, False)      # 다른 호스트에는 키 없이
+    monkeypatch.setattr(ip.requests, "get", lambda *a, **k: _Redirect("http://plain.example/v.mp4"))
+    with pytest.raises(ip.ImageProviderError, match="https"):
+        ip._download_google("https://generativelanguage.googleapis.com/f:download", headers, "veo")
 
 
 def test_image_to_video_rejects_1080p_shorter_than_8s_and_times_out(monkeypatch):

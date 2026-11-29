@@ -22,7 +22,20 @@ const MAX_VIDEO_PARTS = 10000;
 const CompleteVideoBody = z.object({
   parts: z.array(z.object({ part_number: z.number().int().min(1).max(MAX_VIDEO_PARTS), etag: z.string().min(1).max(200) }))
     .min(1).max(MAX_VIDEO_PARTS),
+  // 영상 전체 크기(바이트). 끝내기 요청의 답이 유실돼 워커가 다시 보냈을 때, 이미 합쳐졌는지 확인하는 데 쓴다.
+  size: z.number().int().positive().optional(),
 });
+// 끝내기 재요청을 '이미 끝남' 으로 인정하는 시간. 업로드 ID 는 합치면 사라지므로 재요청은 R2 에서 실패한다.
+const COMPLETE_REPLAY_WINDOW_MS = 10 * 60 * 1000;
+
+// R2 조각 업로드 오류를 워커가 구분할 수 있는 상태로 바꾼다. '그런 업로드·조각이 없다' 는 다시 보내도 같으므로
+// 409, 그 밖(R2 일시 오류)은 503 — 워커가 그 조각만 다시 보낸다. 전부 409 로 답하면 일시 오류 한 번에 긴 렌더가
+// 통째로 실패한다. R2 오류 코드: 10024 NoSuchUpload · 10025/10048 InvalidPart · 10011 EntityTooSmall.
+export function multipartErrorStatus(e: unknown): 409 | 503 {
+  const msg = String((e as { message?: unknown } | null)?.message ?? e);
+  return /\b(10024|10025|10048|10011)\b|NoSuchUpload|InvalidPart|EntityTooSmall|does not exist|could not be found|same size|smaller than/i.test(msg)
+    ? 409 : 503;
+}
 // running 리스: 이 시간 넘게 갱신 안 된 running 잡은 워커 중단/재시작으로 고아가 된 것으로 보고
 // queued 로 회수한다. 단일 워커라 회수 시점엔 렌더 중이 아니지만, 최장 렌더(16장면 ~60분)를
 // 넘는 90분으로 잡아 정상 진행 중인 잡을 오인 회수하지 않게 한다.
@@ -376,8 +389,8 @@ export function mountContentJobs(app: Hono<{ Bindings: Env; Variables: Vars }>) 
       const done = await up.uploadPart(part, body);
       return c.json({ part_number: done.partNumber, etag: done.etag });
     } catch (e) {
-      // 없는 업로드 ID·이미 끝난 업로드 — 워커가 처음부터 다시 올리도록 구분되는 상태로 알린다.
-      return c.text(`upload part failed: ${String(e).slice(0, 200)}`, 409);
+      // 없는 업로드 ID·이미 끝난 업로드는 409(다시 보내도 같다), R2 일시 오류는 503(워커가 이 조각만 다시 보낸다).
+      return c.text(`upload part failed: ${String(e).slice(0, 200)}`, multipartErrorStatus(e));
     }
   });
 
@@ -386,12 +399,21 @@ export function mountContentJobs(app: Hono<{ Bindings: Env; Variables: Vars }>) 
     if (svc.area !== WORKER_AREA) return c.text("forbidden", 403);
     const parsed = CompleteVideoBody.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.text("bad request: parts", 400);
-    const up = c.env.R2.resumeMultipartUpload(`content/video/${c.req.param("id")}.mp4`, c.req.param("uploadId"));
+    const key = `content/video/${c.req.param("id")}.mp4`;
+    const up = c.env.R2.resumeMultipartUpload(key, c.req.param("uploadId"));
     try {
       const obj = await up.complete(parsed.data.parts.map((p) => ({ partNumber: p.part_number, etag: p.etag })));
       return c.json({ ok: true, size: obj.size });
     } catch (e) {
-      return c.text(`complete failed: ${String(e).slice(0, 200)}`, 409);
+      // 첫 요청은 성공했는데 답이 유실돼 워커가 다시 보낸 경우 — 방금 합쳐진 같은 크기의 영상이 있으면 성공으로 답한다.
+      // 이게 없으면 영상은 올라갔는데 작업은 실패로 남는다.
+      if (parsed.data.size) {
+        const head = await c.env.R2.head(key).catch(() => null);
+        if (head && head.size === parsed.data.size && Date.now() - head.uploaded.getTime() < COMPLETE_REPLAY_WINDOW_MS) {
+          return c.json({ ok: true, size: head.size, replay: true });
+        }
+      }
+      return c.text(`complete failed: ${String(e).slice(0, 200)}`, multipartErrorStatus(e));
     }
   });
 

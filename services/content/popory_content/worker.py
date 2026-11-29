@@ -117,9 +117,18 @@ def _release(client, job_id: str) -> None:
 # 인코딩해 왔다(video._x264_q). 이 크기를 넘는 영상은 조각으로 나눠 올린다(포털 API 가 조각 업로드를 지원해야 한다).
 # 기본 인코딩 설정에서는 영상이 이 크기를 넘지 않으므로 예전과 똑같이 한 번에 올라간다 — 화질 상한
 # (POPORY_VIDEO_CRF·POPORY_VIDEO_MAXRATE)을 올린 뒤에야 조각 경로를 탄다.
-VIDEO_SINGLE_PUT_MAX_BYTES = int(os.environ.get("POPORY_VIDEO_SINGLE_PUT_MB", "90")) * 1024 * 1024
+def _env_mb(name: str, default: int, lo: int, hi: int) -> int:
+    """MB 단위 환경변수를 [lo, hi] 로 읽어 바이트로. 빈 값·숫자가 아닌 값은 기본값 — 오타로 워커가 뜨지 못하면 안 된다."""
+    try:
+        value = int(float((os.environ.get(name) or "").strip() or default))
+    except ValueError:
+        value = default
+    return max(lo, min(hi, value)) * 1024 * 1024
+
+
+VIDEO_SINGLE_PUT_MAX_BYTES = _env_mb("POPORY_VIDEO_SINGLE_PUT_MB", 90, 1, 95)
 # R2 규칙: 마지막을 뺀 조각은 5MiB 이상이고 크기가 같아야 한다. 조각 하나도 엣지 한도 안이어야 한다.
-VIDEO_PART_BYTES = max(5, min(90, int(os.environ.get("POPORY_VIDEO_PART_MB", "32")))) * 1024 * 1024
+VIDEO_PART_BYTES = _env_mb("POPORY_VIDEO_PART_MB", 32, 5, 90)
 
 
 def _upload_video(client, job_id: str, mp4: Path) -> None:

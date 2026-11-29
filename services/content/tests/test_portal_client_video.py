@@ -25,9 +25,7 @@ def test_multipart_splits_into_equal_parts_and_completes(monkeypatch, tmp_path):
 
     def request(method, url, headers=None, json=None, timeout=None):
         calls.append((method, url, json))
-        if url.endswith("/video/multipart"):
-            return _R(data={"upload_id": "up/1+="})
-        return _R(data={"ok": True, "size": 23})
+        return _R(data={"upload_id": "up/1+="})
 
     def put(url, headers=None, data=None, timeout=None):
         calls.append(("PUT", url, len(data)))
@@ -35,8 +33,13 @@ def test_multipart_splits_into_equal_parts_and_completes(monkeypatch, tmp_path):
         n = int(url.rsplit("/", 1)[1])
         return _R(data={"part_number": n, "etag": f"e{n}"})
 
+    def post(url, headers=None, json=None, timeout=None):
+        calls.append(("POST", url, json))
+        return _R(data={"ok": True, "size": 23})
+
     monkeypatch.setattr(pc.requests, "request", request)
     monkeypatch.setattr(pc.requests, "put", put)
+    monkeypatch.setattr(pc.requests, "post", post)
     out = _client().put_video_multipart("job1", mp4, part_bytes=10)
     assert out == {"ok": True, "size": 23}
     base = "https://api.example/api/content/jobs/job1/video/multipart"
@@ -44,8 +47,9 @@ def test_multipart_splits_into_equal_parts_and_completes(monkeypatch, tmp_path):
     assert calls[0] == ("POST", base, None)
     # 마지막을 뺀 조각은 크기가 같아야 한다(R2 규칙)
     assert calls[1:4] == [("PUT", f"{up}/1", 10), ("PUT", f"{up}/2", 10), ("PUT", f"{up}/3", 3)]
+    # 끝내기에는 영상 전체 크기를 같이 보낸다 — 답이 유실돼 다시 보냈을 때 서버가 '이미 끝남' 을 알아본다
     assert calls[4] == ("POST", f"{up}/complete", {"parts": [
-        {"part_number": 1, "etag": "e1"}, {"part_number": 2, "etag": "e2"}, {"part_number": 3, "etag": "e3"}]})
+        {"part_number": 1, "etag": "e1"}, {"part_number": 2, "etag": "e2"}, {"part_number": 3, "etag": "e3"}], "size": 23})
 
 
 def test_multipart_retries_a_failed_part_then_aborts_when_it_keeps_failing(monkeypatch, tmp_path):
@@ -68,6 +72,7 @@ def test_multipart_retries_a_failed_part_then_aborts_when_it_keeps_failing(monke
 
     monkeypatch.setattr(pc.requests, "request", request)
     monkeypatch.setattr(pc.requests, "put", flaky)
+    monkeypatch.setattr(pc.requests, "post", lambda url, headers=None, json=None, timeout=None: _R(data={"ok": True}))
     _client().put_video_multipart("job1", mp4, part_bytes=10)
     assert seen["puts"] == 4 and seen["deleted"] == 0            # 조각 3개 + 재시도 1번
 
@@ -83,6 +88,51 @@ def test_multipart_retries_a_failed_part_then_aborts_when_it_keeps_failing(monke
     with pytest.raises(pc.PortalError, match="403"):
         _client().put_video_multipart("job1", mp4, part_bytes=10)
     assert tries == []                                           # 권한 오류는 다시 보내지 않는다
+
+
+def test_complete_is_retried_when_the_answer_is_lost_but_not_on_client_errors(monkeypatch, tmp_path):
+    mp4 = tmp_path / "out.mp4"
+    mp4.write_bytes(b"x" * 15)
+    monkeypatch.setattr(pc.requests, "request", lambda method, url, headers=None, json=None, timeout=None:
+                        _R(data={"upload_id": "u1"}) if method == "POST" else _R(data={"ok": True}))
+    monkeypatch.setattr(pc.requests, "put", lambda url, headers=None, data=None, timeout=None:
+                        _R(data={"part_number": int(url.rsplit("/", 1)[1]), "etag": "e"}))
+    posts = []
+
+    def lost_then_ok(url, headers=None, json=None, timeout=None):
+        posts.append(timeout)
+        if len(posts) == 1:
+            raise pc.requests.ConnectionError("reset")           # 서버는 합쳤는데 답이 오지 않았다
+        return _R(data={"ok": True, "size": 15, "replay": True})
+
+    monkeypatch.setattr(pc.requests, "post", lost_then_ok)
+    assert _client().put_video_multipart("job1", mp4, part_bytes=10)["replay"] is True
+    assert len(posts) == 2 and posts[0] >= 60                    # 합치는 데 걸리는 시간을 넉넉히 기다린다
+
+    posts.clear()
+    monkeypatch.setattr(pc.requests, "post", lambda url, headers=None, json=None, timeout=None:
+                        posts.append(1) or _R(status=409, text="complete failed"))
+    with pytest.raises(pc.PortalError, match="409") as e:
+        _client().put_video_multipart("job1", mp4, part_bytes=10)
+    assert len(posts) == 1 and e.value.status == 409             # 없는 업로드는 다시 보내도 같다
+
+
+def test_unsupported_is_decided_by_status_not_by_text(monkeypatch, tmp_path):
+    mp4 = tmp_path / "out.mp4"
+    mp4.write_bytes(b"x" * 1024)
+    # 작업 ID 나 오류 본문에 "404" 가 들어 있어도, 서버가 404 로 답한 게 아니면 '미지원' 으로 보지 않는다
+    monkeypatch.setattr(pc.requests, "request", lambda *a, **k: _R(status=500, text="upstream said 404"))
+    with pytest.raises(pc.PortalError) as e:
+        _client().put_video_multipart("job404", mp4)
+    assert not isinstance(e.value, pc.MultipartUnsupported) and e.value.status == 500
+
+    def down(*a, **k):
+        raise pc.requests.ConnectionError("https://api.example/api/content/jobs/job404/video/multipart")
+
+    monkeypatch.setattr(pc.requests, "request", down)
+    with pytest.raises(pc.PortalError) as e:
+        _client().put_video_multipart("job404", mp4)
+    assert not isinstance(e.value, pc.MultipartUnsupported) and e.value.status is None
 
 
 def test_multipart_explains_when_api_is_not_deployed_yet(monkeypatch, tmp_path):
@@ -139,7 +189,11 @@ def test_upload_video_uses_single_put_until_file_exceeds_edge_limit(monkeypatch,
     assert c.multi == [("j1", "out.mp4", worker.VIDEO_PART_BYTES)] and len(c.single) == 1
 
 
-def test_part_size_respects_r2_minimum_and_edge_limit():
+def test_part_size_respects_r2_minimum_and_edge_limit(monkeypatch):
     mib = 1024 * 1024
     assert 5 * mib <= worker.VIDEO_PART_BYTES <= 90 * mib        # R2 최소 5MiB, 조각 하나도 엣지 한도(100MB) 안
     assert worker.VIDEO_SINGLE_PUT_MAX_BYTES < 100 * mib
+    # 오타·빈 값·범위 밖 값으로 워커가 뜨지 못하거나 R2 규칙을 어기면 안 된다
+    for raw, want in (("", 32), ("abc", 32), ("2.0", 5), ("64", 64), ("500", 90)):
+        monkeypatch.setenv("POPORY_VIDEO_PART_MB", raw)
+        assert worker._env_mb("POPORY_VIDEO_PART_MB", 32, 5, 90) == want * mib

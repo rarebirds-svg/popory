@@ -1767,8 +1767,11 @@ def test_render_video_uses_extra_images_as_cuts_in_longform_only(monkeypatch, tm
     graph = scene0[scene0.index("-filter_complex") + 1]
     assert "concat=n=3:v=1:a=0[v0]" in graph
     assert any(a.endswith("0_s1.png") for a in scene0) and any(a.endswith("0_s2.png") for a in scene0)
+    # 컷이 여럿이면 프레임 수를 못 박는다 — "-t" 만으로는 한 프레임이 더 나가 자막이 장면마다 조금씩 밀린다
+    assert scene0[scene0.index("-frames:v") + 1] == str(20 * video.FPS)
     scene1 = next(c for c in cmds if c[-1].endswith("scene_1.mkv"))
     assert "concat=" not in scene1[scene1.index("-filter_complex") + 1]   # 추가 그림이 없는 장면은 예전 그대로
+    assert "-frames:v" not in scene1
 
     asked.clear()
     video.render_video(scenes, job_id="shots_p", image_fetcher=lambda p: asked.append(p) or b"IMG", portrait=True)
@@ -1794,6 +1797,36 @@ def test_render_video_drops_failed_extra_image_and_promotes_when_first_fails(mon
     assert cards == [("0.png", b"ok1")]                                 # 남은 그림 한 장이 장면 전체를 맡는다(단색 화면 대신)
     scene0 = next(c for c in cmds if c[-1].endswith("scene_0.mkv"))
     assert "concat=" not in scene0[scene0.index("-filter_complex") + 1]
+
+
+def test_extra_shot_files_are_named_by_prompt_order_and_stale_ones_removed(monkeypatch, tmp_path):
+    from popory_content import video
+    _render_stub(monkeypatch, tmp_path, video)
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(video, "_master_audio", lambda src, out, bgm, scale=None: None)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 1.0)
+    monkeypatch.setattr(video, "_pan_headroom", lambda size, portrait=False: 0)
+    cards = []
+    monkeypatch.setattr(video, "_render_card", lambda t, s, out, **k: cards.append((out.name, k.get("bg_image_bytes"))))
+    _capture_runs(monkeypatch, video)
+    work = tmp_path / "video_shots_names"
+    work.mkdir()
+    (work / "0_s3.png").write_bytes(b"old")                       # 지난 렌더(다른 대본)가 남긴 추가 컷
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다. 셋입니다. 넷입니다.", "image_prompt": "p0",
+               "extra_image_prompts": ["bad1", "ok2"]}]
+    fetch = lambda p: None if p.startswith("bad") else p.encode()
+    video.render_video(scenes, job_id="shots_names", image_fetcher=fetch)
+    # 첫 추가 그림이 실패해도 둘째 그림의 파일 이름은 '둘째 프롬프트' 그대로다 — 재렌더가 프롬프트와 파일을 짝짓는다
+    assert cards == [("0.png", b"p0"), ("0_s2.png", b"ok2")]
+    assert not (work / "0_s3.png").exists()                       # 남아 있으면 재렌더가 엉뚱한 그림을 다시 쓴다
+
+
+def test_env_int_survives_typos(monkeypatch):
+    from popory_content import video
+    for raw, want in (("", 1), ("abc", 1), ("2.0", 2), ("3", 3), ("99", 4), ("-5", 1)):
+        monkeypatch.setenv("POPORY_SCENE_SHOTS", raw)
+        assert video._env_int("POPORY_SCENE_SHOTS", 1, 1, 4) == want   # 오타 하나로 워커가 뜨지 못하면 안 된다
 
 
 def test_render_video_does_not_generate_images_a_short_scene_cannot_use(monkeypatch, tmp_path):

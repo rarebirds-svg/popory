@@ -529,6 +529,18 @@ NATURAL_PACING = os.environ.get("POPORY_TTS_NATURAL", "0") == "1"
 NATURAL_MIN_PAUSE = _env_float("POPORY_TTS_NATURAL_MIN_PAUSE", 0.0, 0.0, 1.5)
 
 
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    """정수 환경변수를 [lo, hi] 로 읽는다. 빈 값·숫자가 아닌 값은 기본값 — 오타 하나로 워커가 뜨지 못하면 안 된다."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return default
+    return max(lo, min(hi, value))
+
+
 def _gaps_for(sentences: list[str], gap: float = SENTENCE_GAP,
               question_gap: float = QUESTION_GAP) -> list[float]:
     """문장 i 와 i+1 사이에 넣을 무음 길이(len = 문장 수 - 1). 물음표 종결 뒤엔 더 긴 호흡."""
@@ -854,7 +866,7 @@ def _pan_amplitude(dur: float, headroom: int) -> int:
 # 2 이상이면 대본이 장면마다 추가 이미지 프롬프트(extra_image_prompts)를 내고, 한 장면 안에서 그림을 바꾼다.
 # **그림 수가 그만큼 늘어난다** — 16장면 × 3컷이면 하루 48장이라 Cloudflare 무료 한도(하루 1만 뉴런)를 거의 다 쓰고,
 # 넘치면 로컬 생성으로 내려간다. 이미지 검수(claude) 호출도 같이 늘어난다. 쇼츠는 장면이 7초 안팎이라 적용하지 않는다.
-SCENE_SHOTS_MAX = max(1, min(4, int(os.environ.get("POPORY_SCENE_SHOTS", "1") or "1")))
+SCENE_SHOTS_MAX = _env_int("POPORY_SCENE_SHOTS", 1, 1, 4)
 # 컷 하나의 최소 길이. 이보다 짧게 나뉘면 그 컷은 만들지 않는다(그림이 너무 빨리 바뀌면 산만하다).
 SHOT_MIN_SECONDS = _env_float("POPORY_SHOT_MIN_SECONDS", 5.0, 2.0, 30.0)
 # 컷은 다음 문장이 시작되기 조금 전(문장 사이 숨)에 둔다 — 말과 동시에 바뀌는 것보다 자연스럽다.
@@ -1243,10 +1255,11 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
         # (짧은 장면에 쓰지도 않을 그림을 만들면 무료 한도와 검수 호출만 쓴다). 못 만든 것은 빼고 남은 것만 쓴다.
         starts = [st for st, _ in spans]
         extra_bgs: list[bytes] = []
+        extra_ids: list[int] = []   # 각 추가 그림이 몇 번째 추가 프롬프트의 것인지(1부터) — 파일 이름에 쓴다
         if shots_max > 1 and image_fetcher:
             extra_prompts = [p for p in (scene.get("extra_image_prompts") or []) if p][: shots_max - 1]
             usable = len(_shot_frames(starts, dur, 1 + len(extra_prompts))) - 1
-            for extra in extra_prompts[:usable]:
+            for idx, extra in enumerate(extra_prompts[:usable], start=1):
                 images_total += 1
                 try:
                     got = image_fetcher(extra)
@@ -1256,8 +1269,14 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
                     images_missing += 1
                 else:
                     extra_bgs.append(got)
+                    extra_ids.append(idx)
         if bg_bytes is None and extra_bgs:
-            bg_bytes = extra_bgs.pop(0)   # 첫 그림만 실패했으면 다음 그림을 앞으로 당긴다(단색 화면보다 낫다)
+            # 첫 그림만 실패했으면 다음 그림을 앞으로 당긴다(단색 화면보다 낫다)
+            bg_bytes = extra_bgs.pop(0)
+            extra_ids.pop(0)
+        # 지난 렌더가 남긴 추가 컷 배경은 지운다 — 대본이 바뀐 뒤에도 남아 있으면 재렌더가 엉뚱한 그림을 다시 쓴다.
+        for stale in work.glob(f"{i}_s*.png"):
+            stale.unlink(missing_ok=True)
         # 컷마다 배경 한 장. 컷이 하나면(기본) 장면 전체가 그림 한 장이다. 컷 경계는 문장이 시작되는 자리에 둔다.
         shot_bgs = [bg_bytes, *extra_bgs]
         shot_frames = _shot_frames(starts, dur, len(shot_bgs))
@@ -1269,8 +1288,10 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
             # 커버 크롭이 버리던 여유만큼 캔버스를 키워 그 안에서 패닝한다(확대율은 그대로 → 화질 손실 없음).
             pan_px = _pan_amplitude(shot_dur, _pan_headroom(_image_size(shot_bgs[k]), portrait)) if motion else 0
             canvas = (fw + pan_px, fh) if portrait else (fw, fh + pan_px)
-            # 첫 컷은 예전 이름({i}.png) 그대로 — 재렌더가 그 파일을 배경으로 다시 쓴다. 추가 컷은 {i}_s{k}.png.
-            shot_png = work / (f"{i}.png" if k == 0 else f"{i}_s{k}.png")
+            # 첫 컷은 예전 이름({i}.png) 그대로 — 재렌더가 그 파일을 배경으로 다시 쓴다. 추가 컷은 {i}_s{n}.png,
+            # n 은 '몇 번째 추가 프롬프트의 그림인가'다(쓰인 컷 순번이 아니라) — 앞 그림이 실패해 한 칸씩 당겨져도
+            # 재렌더가 프롬프트와 파일을 제대로 짝짓는다.
+            shot_png = work / (f"{i}.png" if k == 0 else f"{i}_s{extra_ids[k - 1]}.png")
             _render_card("", "", shot_png, bg_image_bytes=shot_bgs[k], portrait=portrait,
                          canvas=canvas, scrim=False)
             shot_pngs.append(shot_png)
@@ -1308,12 +1329,16 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
         graph += ";" + _clip_audio_chain("[1:a]", dur) + "[aout]"
         # 오디오는 PCM 으로 두고 영상·오디오 길이를 dur 로 정확히 맞춘다(-shortest 를 쓰지 않는다). AAC 는
         # 마지막 프레임을 무음으로 채워 클립마다 수십 ms 길어지고, 이어 붙이면 그 여분이 쌓여 소리가 밀린다.
+        # 컷이 여럿이면 영상 프레임 수를 못 박는다. 이어 붙인(concat) 배경은 시간 눈금이 달라, 프레임 수가 3으로 나눠
+        # 2가 남는 장면에서 "-t" 만으로는 한 프레임이 더 나간다(실측: 407프레임 장면 → 408프레임). 오디오는 그대로라
+        # 그 장면마다 영상·자막이 소리보다 1프레임씩 늦어지고, 이어 붙이면 쌓인다(2026-11-29 검토에서 발견).
+        pin_frames = ["-frames:v", str(sum(shot_frames))] if len(shot_frames) > 1 else []
         _run([
             FFMPEG_BIN, "-y", *inputs,
             "-filter_complex", graph,
             "-map", f"[{prev}]", "-map", "[aout]",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(FPS), *_x264_q(portrait), "-t", f"{dur:.6f}",
-            "-c:a", "pcm_s16le", str(clip),
+            *pin_frames, "-c:a", "pcm_s16le", str(clip),
         ])
         clips.append(clip)
 

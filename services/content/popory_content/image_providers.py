@@ -12,6 +12,7 @@
 import base64
 import os
 import time
+from urllib.parse import urlparse
 
 import requests
 
@@ -209,10 +210,33 @@ def image_to_video(image: bytes, prompt: str, *, model: str = "veo-3.1-lite-gene
         uri = data["response"]["generateVideoResponse"]["generatedSamples"][0]["video"]["uri"]
     except (KeyError, IndexError, TypeError) as e:
         raise ImageProviderError(f"{model}: 응답에 영상 주소 없음 — {str(data)[:200]}") from e
-    try:
-        got = requests.get(uri, headers=headers, timeout=TIMEOUT_SECONDS, allow_redirects=True)
-    except requests.RequestException as e:
-        raise ImageProviderError(f"{model}: 영상 내려받기 실패 — {e}") from e
-    if got.status_code != 200 or not got.content:
-        raise ImageProviderError(f"{model}: 영상 내려받기 {got.status_code}")
-    return got.content
+    return _download_google(uri, headers, model)
+
+
+def _is_google_api(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return url.startswith("https://") and (host == "googleapis.com" or host.endswith(".googleapis.com"))
+
+
+def _download_google(uri: str, headers: dict, label: str, max_hops: int = 3) -> bytes:
+    """응답에 든 주소에서 파일을 받는다. **API 키는 Google API 호스트로만 보낸다** — 주소는 응답 본문에서 온 값이고,
+    requests 는 리다이렉트를 따라갈 때 Authorization 만 떼고 다른 헤더는 그대로 넘긴다. 리다이렉트를 직접 따라가며
+    다른 호스트로 넘어가면 키를 뺀다."""
+    if not _is_google_api(uri):
+        raise ImageProviderError(f"{label}: 영상 주소가 Google API 호스트가 아님")
+    url = uri
+    for _ in range(max_hops + 1):
+        try:
+            got = requests.get(url, headers=headers if _is_google_api(url) else None,
+                               timeout=TIMEOUT_SECONDS, allow_redirects=False)
+        except requests.RequestException as e:
+            raise ImageProviderError(f"{label}: 영상 내려받기 실패 — {e}") from e
+        if got.status_code in (301, 302, 303, 307, 308):
+            url = str(getattr(got, "headers", {}).get("Location") or "")
+            if not url.startswith("https://"):
+                raise ImageProviderError(f"{label}: 영상 주소 리다이렉트가 https 가 아님")
+            continue
+        if got.status_code != 200 or not got.content:
+            raise ImageProviderError(f"{label}: 영상 내려받기 {got.status_code}")
+        return got.content
+    raise ImageProviderError(f"{label}: 영상 주소 리다이렉트가 너무 많음")
