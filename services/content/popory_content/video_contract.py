@@ -46,6 +46,18 @@ def normalize_card(card: Any) -> dict[str, Any] | None:
     return None
 
 
+# 장면 안에서 그림을 더 바꿀 때 쓰는 추가 이미지 프롬프트 수 상한(첫 그림 제외).
+EXTRA_PROMPTS_MAX = 3
+
+
+def normalize_extra_prompts(value: Any) -> list[str]:
+    """장면의 extra_image_prompts 를 문자열 목록으로 정리한다. 모양이 틀리면 빈 목록 — 추가 그림은 있으면 좋은
+    것이지 대본이 아니다(카드와 같은 원칙)."""
+    if not isinstance(value, list):
+        return []
+    return [str(x).strip() for x in value if isinstance(x, str) and x.strip()][:EXTRA_PROMPTS_MAX]
+
+
 def ensure_ending_cta(scenes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """마지막 장면이 구독 CTA 를 담고 있지 않으면 결정적 엔딩 CTA 장면을 덧붙인다(멱등).
     LLM 이 "구독 요청 금지" 시절 습관대로 CTA 를 빼먹어도 영상이 CTA 없이 끝나지 않게 한다."""
@@ -78,6 +90,11 @@ def parse_video(text: str, *, ending_cta: bool = False) -> tuple[list[dict[str, 
             s["card"] = card
         else:
             s.pop("card", None)
+        extras = normalize_extra_prompts(s.get("extra_image_prompts"))
+        if extras:
+            s["extra_image_prompts"] = extras
+        else:
+            s.pop("extra_image_prompts", None)
     if ending_cta:
         scenes = ensure_ending_cta(scenes)
     meta["description"] = append_description_cta(meta.get("description", ""))  # 구독 CTA·브랜딩 결정적 append

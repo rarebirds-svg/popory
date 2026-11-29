@@ -18,8 +18,8 @@ from popory_content.generate import (generate, GenerateError, generate_youtube_p
                                      usage_limited)
 from popory_content.video_prompt import build_shorts_system_prompt, build_shorts_user_message
 from popory_content.video import make_video, media_tools_problem, VideoError, render_thumbnail, render_video, tts_meta, TMP
-from popory_content.rerender import (parse_script, load_backgrounds, build_scenes, scene_records,
-                                     image_fetcher as rerender_fetcher)
+from popory_content.rerender import (parse_script, load_backgrounds, load_extra_backgrounds, build_scenes,
+                                     scene_records, image_fetcher as rerender_fetcher)
 from popory_content.subtitles import to_srt
 from popory_content.translate import translate_lines
 from popory_content.youtube_upload import upload, upload_caption, set_thumbnail
@@ -311,13 +311,14 @@ def _rerender_video(client, job: dict, draft: str | None, portrait: bool) -> Non
         meta.pop(key, None)
     script = parse_script(draft)
     backgrounds = load_backgrounds(TMP / f"video_{job_id}", len(script))
-    scenes = build_scenes(script, meta, backgrounds)
+    extras = load_extra_backgrounds(TMP / f"video_{job_id}") if backgrounds else {}
+    scenes = build_scenes(script, meta, backgrounds, extras)
     anchor = StyleAnchor(IMAGE_STYLE_ANCHOR)
     if backgrounds:
         # 일부 장면만 새로 그려야 할 때 남은 배경의 톤을 따르게 한다.
         anchor.adopt(backgrounds[min(backgrounds)])
     shape = "portrait" if portrait else "landscape"
-    fetch = rerender_fetcher(backgrounds, lambda p: _safe_image(client, p, job_id, anchor, shape))
+    fetch = rerender_fetcher(backgrounds, lambda p: _safe_image(client, p, job_id, anchor, shape), extras)
     voice = VOICE[opts["voice"]]
     tts_stats: dict = {}
     mp4, img_missing, img_total, cues = render_video(scenes, job_id=job_id, image_fetcher=fetch, voice=voice,

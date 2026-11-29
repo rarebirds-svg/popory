@@ -1691,3 +1691,122 @@ def test_scene_narration_whole_audio_uses_given_cuts_for_subtitles(tmp_path):
     # 줄 전환은 숨을 뺀 실제 발화 길이로 나눈다
     assert nar.speech == pytest.approx([1.0, 1.28], abs=0.02)
     assert [len(x) / 2 / rate for x in nar.seg_audio] == pytest.approx([1.0, 1.28], abs=0.02)
+
+
+# --- 장면 안 컷 전환: 긴 장면에서 그림을 여러 번 바꾼다 ---
+
+def test_shot_frames_cut_only_where_a_sentence_starts():
+    from popory_content import video
+    fps = video.FPS
+    # 30초 장면, 문장 시작 0·6·13·21·26초 → 3컷이면 10·20초에 가까운 문장 시작(13·21초, 조금 앞)에서 바뀐다
+    frames = video._shot_frames([0.0, 6.0, 13.0, 21.0, 26.0], 30.0, 3, min_len=5.0)
+    assert sum(frames) == 30 * fps and len(frames) == 3
+    lead = round(video.SHOT_LEAD_S * fps)
+    assert frames[0] == 13 * fps - lead and frames[0] + frames[1] == 21 * fps - lead
+    # 컷이 하나면 장면 전체
+    assert video._shot_frames([0.0, 6.0], 30.0, 1) == [30 * fps]
+
+
+def test_shot_frames_drop_cuts_that_would_be_too_short():
+    from popory_content import video
+    fps = video.FPS
+    # 문장이 하나뿐이면 바꿀 자리가 없다
+    assert video._shot_frames([0.0], 20.0, 3) == [20 * fps]
+    # 12초 장면을 5초 이상 컷으로는 둘까지만 나눌 수 있다
+    frames = video._shot_frames([0.0, 3.0, 6.0, 9.0], 12.0, 3, min_len=5.0)
+    assert len(frames) == 2 and sum(frames) == 12 * fps and min(frames) >= 5 * fps
+    # 짧은 장면은 나누지 않는다
+    assert video._shot_frames([0.0, 2.0, 4.0], 7.0, 3, min_len=5.0) == [7 * fps]
+
+
+def test_shots_graph_is_unchanged_for_one_shot_and_concats_many():
+    from popory_content import video
+    assert video._shots_graph(["ZP"], [300], 9) == "[0:v]ZP[v0]"          # 기본(컷 1개)은 예전 그래프 그대로
+    g = video._shots_graph(["A", "B", "C"], [150, 90, 60], 7)
+    assert g.startswith("[0:v]A,fps=30,trim=duration=5.000000,setpts=PTS-STARTPTS,setsar=1[b0];")
+    assert "[7:v]B,fps=30,trim=duration=3.000000" in g and "[8:v]C,fps=30,trim=duration=2.000000" in g
+    assert g.endswith("[b0][b1][b2]concat=n=3:v=1:a=0[v0]")
+
+
+def test_scene_shots_default_is_one():
+    from popory_content import video
+    assert video.SCENE_SHOTS_MAX == 1                                   # 그림 수·한도가 늘어나므로 기본은 꺼 둔다
+
+
+def _capture_runs(monkeypatch, video):
+    """ffmpeg 명령을 기록만 하고, 출력 파일은 빈 파일로 만들어 둔다(뒤 단계가 그 파일을 복사한다)."""
+    cmds = []
+
+    def run(cmd):
+        cmds.append([str(c) for c in cmd])
+        Path(str(cmd[-1])).write_bytes(b"")
+
+    monkeypatch.setattr(video, "_run", run)
+    # 문장 조각은 4초, 장면 오디오(문장 넷 + 사이 무음)는 20초로 본다 — 스텁이 전부 같은 길이를 주면 장면이 문장보다 짧아진다.
+    monkeypatch.setattr(video, "_duration", lambda path: 20.0 if Path(str(path)).name in ("0.wav", "0_chapter.wav") else 4.0)
+    return cmds
+
+
+def test_render_video_uses_extra_images_as_cuts_in_longform_only(monkeypatch, tmp_path):
+    from popory_content import video
+    _render_stub(monkeypatch, tmp_path, video)
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(video, "_master_audio", lambda src, out, bgm, scale=None: None)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 1.0)
+    monkeypatch.setattr(video, "_pan_headroom", lambda size, portrait=False: 0)
+    cmds = _capture_runs(monkeypatch, video)
+    asked = []
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다. 셋입니다. 넷입니다.", "image_prompt": "p0",
+               "extra_image_prompts": ["p1", "p2", "p3"]},
+              {"caption": "b", "narration": "짧은 장면.", "image_prompt": "q0"}]
+    _, missing, total, _ = video.render_video(scenes, job_id="shots", image_fetcher=lambda p: asked.append(p) or b"IMG")
+    assert asked == ["p0", "p1", "p2", "q0"]                            # 장면당 최대 3컷 — 넷째 그림은 만들지 않는다
+    assert (missing, total) == (0, 4)
+    scene0 = next(c for c in cmds if c[-1].endswith("scene_0.mkv"))
+    graph = scene0[scene0.index("-filter_complex") + 1]
+    assert "concat=n=3:v=1:a=0[v0]" in graph
+    assert any(a.endswith("0_s1.png") for a in scene0) and any(a.endswith("0_s2.png") for a in scene0)
+    scene1 = next(c for c in cmds if c[-1].endswith("scene_1.mkv"))
+    assert "concat=" not in scene1[scene1.index("-filter_complex") + 1]   # 추가 그림이 없는 장면은 예전 그대로
+
+    asked.clear()
+    video.render_video(scenes, job_id="shots_p", image_fetcher=lambda p: asked.append(p) or b"IMG", portrait=True)
+    assert asked == ["p0", "q0"]                                        # 쇼츠는 장면이 짧아 적용하지 않는다
+
+
+def test_render_video_drops_failed_extra_image_and_promotes_when_first_fails(monkeypatch, tmp_path):
+    from popory_content import video
+    _render_stub(monkeypatch, tmp_path, video)
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(video, "_master_audio", lambda src, out, bgm, scale=None: None)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 1.0)
+    monkeypatch.setattr(video, "_pan_headroom", lambda size, portrait=False: 0)
+    cards = []
+    monkeypatch.setattr(video, "_render_card", lambda t, s, out, **k: cards.append((out.name, k.get("bg_image_bytes"))))
+    cmds = _capture_runs(monkeypatch, video)
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다. 셋입니다.", "image_prompt": "bad",
+               "extra_image_prompts": ["ok1", "bad2"]}]
+    fetch = lambda p: None if p.startswith("bad") else p.encode()
+    _, missing, total, _ = video.render_video(scenes, job_id="shots_fail", image_fetcher=fetch)
+    assert (missing, total) == (2, 3)                                   # 못 만든 그림은 누락으로 센다
+    assert cards == [("0.png", b"ok1")]                                 # 남은 그림 한 장이 장면 전체를 맡는다(단색 화면 대신)
+    scene0 = next(c for c in cmds if c[-1].endswith("scene_0.mkv"))
+    assert "concat=" not in scene0[scene0.index("-filter_complex") + 1]
+
+
+def test_render_video_does_not_generate_images_a_short_scene_cannot_use(monkeypatch, tmp_path):
+    from popory_content import video
+    _render_stub(monkeypatch, tmp_path, video)
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(video, "_master_audio", lambda src, out, bgm, scale=None: None)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    monkeypatch.setattr(video, "_pan_headroom", lambda size, portrait=False: 0)
+    _capture_runs(monkeypatch, video)                                   # 장면 20초, 문장 시작 0·4.7·9.4·14.1초
+    asked = []
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다. 셋입니다. 넷입니다.", "image_prompt": "p0",
+               "extra_image_prompts": ["p1", "p2"]}]
+    monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 8.0)                 # 8초 이상 컷으로는 둘까지만 나눌 수 있다
+    _, missing, total, _ = video.render_video(scenes, job_id="shots_short", image_fetcher=lambda p: asked.append(p) or b"IMG")
+    assert asked == ["p0", "p1"] and (missing, total) == (0, 2)         # 쓰지 못할 셋째 그림은 만들지 않는다

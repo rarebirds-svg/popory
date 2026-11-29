@@ -112,7 +112,9 @@ def generate_scenes(*, topic: str, sources: list[dict[str, Any]], style_samples:
                     feature: str = "video_script") -> tuple[list[dict[str, Any]], dict[str, Any]]:
     sp_builder = system_prompt_builder or build_video_system_prompt
     um_builder = user_msg_builder or build_video_user_message
-    sp = sp_builder(style_samples, scene_count=scene_count, image_style_kw=image_style_kw)
+    # 장면 안 컷 전환은 롱폼만(쇼츠는 장면이 짧다). 꺼져 있으면 인자를 넘기지 않아 프롬프트가 예전과 같다.
+    extra = {"shots_max": SCENE_SHOTS_MAX} if feature == "video_script" and SCENE_SHOTS_MAX > 1 else {}
+    sp = sp_builder(style_samples, scene_count=scene_count, image_style_kw=image_style_kw, **extra)
     um = um_builder(topic, sources)
     # 롱폼과 쇼츠는 대본 성격이 달라 어드민에서 따로 고를 수 있다(feature 로 갈린다).
     # 엔딩 CTA 보장은 롱폼만 — 쇼츠는 60초 안에 CTA 를 넣지 않는다.
@@ -848,6 +850,53 @@ def _pan_amplitude(dur: float, headroom: int) -> int:
     return amp if amp >= PAN_MIN_PX else 0
 
 
+# 장면 안 컷 전환(2026-11, 기본 1 = 꺼짐). 롱폼은 장면이 30~50초라 그림 한 장이 줌·패닝만으로 그 시간을 버틴다.
+# 2 이상이면 대본이 장면마다 추가 이미지 프롬프트(extra_image_prompts)를 내고, 한 장면 안에서 그림을 바꾼다.
+# **그림 수가 그만큼 늘어난다** — 16장면 × 3컷이면 하루 48장이라 Cloudflare 무료 한도(하루 1만 뉴런)를 거의 다 쓰고,
+# 넘치면 로컬 생성으로 내려간다. 이미지 검수(claude) 호출도 같이 늘어난다. 쇼츠는 장면이 7초 안팎이라 적용하지 않는다.
+SCENE_SHOTS_MAX = max(1, min(4, int(os.environ.get("POPORY_SCENE_SHOTS", "1") or "1")))
+# 컷 하나의 최소 길이. 이보다 짧게 나뉘면 그 컷은 만들지 않는다(그림이 너무 빨리 바뀌면 산만하다).
+SHOT_MIN_SECONDS = _env_float("POPORY_SHOT_MIN_SECONDS", 5.0, 2.0, 30.0)
+# 컷은 다음 문장이 시작되기 조금 전(문장 사이 숨)에 둔다 — 말과 동시에 바뀌는 것보다 자연스럽다.
+SHOT_LEAD_S = 0.15
+
+
+def _shot_frames(sentence_starts: list[float], dur: float, shots: int,
+                 min_len: "float | None" = None) -> list[int]:
+    """장면(dur 초)을 최대 shots 개의 컷으로 나눈 컷별 프레임 수(합 = 장면 프레임 수).
+
+    컷은 **문장이 시작되는 자리에만** 둔다 — 말 중간에 그림이 바뀌면 산만하다. 고르게 나눈 위치에 가장 가까운
+    문장 시작을 고르고, 컷이 min_len 보다 짧아지는 자리는 건너뛴다(그래서 컷 수가 shots 보다 적을 수 있다)."""
+    total = max(1, round(dur * FPS))
+    if shots <= 1:
+        return [total]
+    low = round((SHOT_MIN_SECONDS if min_len is None else min_len) * FPS)
+    cands = sorted({round((t - SHOT_LEAD_S) * FPS) for t in sentence_starts[1:]})
+    cuts: list[int] = []
+    for k in range(1, shots):
+        last = cuts[-1] if cuts else 0
+        ok = [f for f in cands if f - last >= low and total - f >= low]
+        if not ok:
+            break
+        cuts.append(min(ok, key=lambda f: abs(f - total * k / shots)))
+    edges = [0, *cuts, total]
+    return [edges[i + 1] - edges[i] for i in range(len(edges) - 1)]
+
+
+def _shots_graph(filters: list[str], frames: list[int], extra_input_start: int) -> str:
+    """컷별 줌 필터를 순서대로 이어 [v0] 을 만드는 필터 그래프. 첫 컷은 입력 0, 나머지는 extra_input_start 부터.
+    컷이 하나면 예전과 같은 그래프다."""
+    if len(filters) == 1:
+        return f"[0:v]{filters[0]}[v0]"
+    parts = []
+    for k, (vf, n) in enumerate(zip(filters, frames)):
+        src = 0 if k == 0 else extra_input_start + k - 1
+        # 정지 이미지 입력은 끝이 없으므로 컷 길이만큼만 잘라 낸다(프레임 경계에 맞춘 길이라 컷 사이에 틈이 없다).
+        parts.append(f"[{src}:v]{vf},fps={FPS},trim=duration={n / FPS:.6f},setpts=PTS-STARTPTS,setsar=1[b{k}]")
+    joined = "".join(f"[b{k}]" for k in range(len(filters)))
+    return ";".join(parts) + f";{joined}concat=n={len(filters)}:v=1:a=0[v0]"
+
+
 def _zoompan_filter(dur: float, portrait: bool = False, variant: int = 0,
                     pan_px: int = 0, motion: bool = True) -> str:
     """정지 이미지에 왕복(삼각파) 줌 + 편도 패닝을 건다.
@@ -1135,6 +1184,7 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
     clips: list[Path] = []
     scene_local_cues: list[list[Cue]] = []
     motion = MOTION_SHORTS if portrait else MOTION_LONGFORM
+    shots_max = 1 if portrait else SCENE_SHOTS_MAX
     images_missing = 0
     images_total = 0
     # 줌 무빙 시작점을 job_id로 정해 같은 작업은 항상 같은 결과가 나오게 한다(_pick_bgm과 같은 방식).
@@ -1184,24 +1234,53 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
             audio = padded
         # 클립 길이를 프레임 경계로 올리고(_frame_align) 오디오도 같은 길이로 맞춘다 — 자막 시점은 그대로다.
         dur = _frame_align(_duration(audio))
-        # 커버 크롭이 버리던 여유만큼 캔버스를 키워 그 안에서 패닝한다(확대율은 그대로 → 화질 손실 없음).
-        pan_px = _pan_amplitude(dur, _pan_headroom(_image_size(bg_bytes), portrait)) if motion else 0
-        fw, fh = (PORTRAIT_W, PORTRAIT_H) if portrait else (LANDSCAPE_W, LANDSCAPE_H)
-        canvas = (fw + pan_px, fh) if portrait else (fw, fh + pan_px)
-        base_png = work / f"{i}.png"
-        _render_card("", "", base_png, bg_image_bytes=bg_bytes, portrait=portrait,
-                     canvas=canvas, scrim=False)
         head_png = work / f"head_{i}.png"
         _render_headline_png(caption, head_png, portrait=portrait)
         # 헤드라인·문장 자막을 zoompan 위에 오버레이(줌과 무관하게 고정).
         spans = _spans_from_durations(seg_durs, gaps)
         scene_local_cues.append([(st, en, sentences[k]) for k, (st, en) in enumerate(spans)])
-        # 입력: 0=배경, 1=오디오, 2=헤드라인, 3=스크림, 4+=자막 조각.
-        inputs = ["-loop", "1", "-i", str(base_png), "-i", str(audio),
+        # 장면 안에서 그림을 더 바꿀 때 쓸 추가 이미지. 이 장면 길이로 실제로 나눌 수 있는 컷 수만큼만 만든다
+        # (짧은 장면에 쓰지도 않을 그림을 만들면 무료 한도와 검수 호출만 쓴다). 못 만든 것은 빼고 남은 것만 쓴다.
+        starts = [st for st, _ in spans]
+        extra_bgs: list[bytes] = []
+        if shots_max > 1 and image_fetcher:
+            extra_prompts = [p for p in (scene.get("extra_image_prompts") or []) if p][: shots_max - 1]
+            usable = len(_shot_frames(starts, dur, 1 + len(extra_prompts))) - 1
+            for extra in extra_prompts[:usable]:
+                images_total += 1
+                try:
+                    got = image_fetcher(extra)
+                except Exception:  # noqa: BLE001
+                    got = None
+                if got is None:
+                    images_missing += 1
+                else:
+                    extra_bgs.append(got)
+        if bg_bytes is None and extra_bgs:
+            bg_bytes = extra_bgs.pop(0)   # 첫 그림만 실패했으면 다음 그림을 앞으로 당긴다(단색 화면보다 낫다)
+        # 컷마다 배경 한 장. 컷이 하나면(기본) 장면 전체가 그림 한 장이다. 컷 경계는 문장이 시작되는 자리에 둔다.
+        shot_bgs = [bg_bytes, *extra_bgs]
+        shot_frames = _shot_frames(starts, dur, len(shot_bgs))
+        fw, fh = (PORTRAIT_W, PORTRAIT_H) if portrait else (LANDSCAPE_W, LANDSCAPE_H)
+        shot_pngs: list[Path] = []
+        shot_filters: list[str] = []
+        for k, frames_k in enumerate(shot_frames):
+            shot_dur = frames_k / FPS
+            # 커버 크롭이 버리던 여유만큼 캔버스를 키워 그 안에서 패닝한다(확대율은 그대로 → 화질 손실 없음).
+            pan_px = _pan_amplitude(shot_dur, _pan_headroom(_image_size(shot_bgs[k]), portrait)) if motion else 0
+            canvas = (fw + pan_px, fh) if portrait else (fw, fh + pan_px)
+            # 첫 컷은 예전 이름({i}.png) 그대로 — 재렌더가 그 파일을 배경으로 다시 쓴다. 추가 컷은 {i}_s{k}.png.
+            shot_png = work / (f"{i}.png" if k == 0 else f"{i}_s{k}.png")
+            _render_card("", "", shot_png, bg_image_bytes=shot_bgs[k], portrait=portrait,
+                         canvas=canvas, scrim=False)
+            shot_pngs.append(shot_png)
+            shot_filters.append(_zoompan_filter(shot_dur, portrait, variant=motion_base + i + k,
+                                                pan_px=pan_px, motion=motion))
+        # 입력: 0=배경(첫 컷), 1=오디오, 2=헤드라인, 3=스크림, 4+=자막 조각, 그 뒤=추가 컷 배경.
+        inputs = ["-loop", "1", "-i", str(shot_pngs[0]), "-i", str(audio),
                   "-loop", "1", "-i", str(head_png), "-loop", "1", "-i", str(scrim_png)]
-        graph = f"[0:v]{_zoompan_filter(dur, portrait, variant=motion_base + i, pan_px=pan_px, motion=motion)}[v0]"
         # 스크림·헤드라인은 화면에 고정(줌·패닝에 끌려다니지 않음). 스크림이 먼저 깔린다.
-        graph += ";[v0][3:v]overlay=0:0[vs];[vs][2:v]overlay=0:0[vh]"
+        graph = ";[v0][3:v]overlay=0:0[vs];[vs][2:v]overlay=0:0[vh]"
         prev = "vh"
         # 화면 자막은 한 줄씩 끊어 띄운다. cue(위에서 만든 SRT·번역 단위)는 문장 그대로 두고
         # 여기서만 쪼갠다 — 번역기에 문장 조각을 넘기면 주어·술어가 잘려 품질이 떨어진다.
@@ -1221,6 +1300,10 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
                           f":enable='between(t,{cst:.3f},{cen:.3f})'[{out}]")
                 prev = out
                 n += 1
+        # 추가 컷 배경은 자막 입력 뒤에 붙인다(앞쪽 입력 번호가 바뀌지 않게).
+        for extra_png in shot_pngs[1:]:
+            inputs += ["-loop", "1", "-i", str(extra_png)]
+        graph = _shots_graph(shot_filters, shot_frames, 4 + n) + graph
         clip = work / f"scene_{i}.mkv"
         graph += ";" + _clip_audio_chain("[1:a]", dur) + "[aout]"
         # 오디오는 PCM 으로 두고 영상·오디오 길이를 dur 로 정확히 맞춘다(-shortest 를 쓰지 않는다). AAC 는

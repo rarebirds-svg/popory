@@ -72,10 +72,12 @@ def _motion_rows() -> list[dict]:
             "쇼츠는 장면이 짧아 같은 폭이 더 빠르게 느껴져 상한을 따로 둔다. 하한(6%)보다 낮게 잡아도 하한이 우선."),
         row("패닝 속도", f"초당 {video.PAN_RATE_PX_PER_SEC:g}px", "초당 7px", None,
             "원본에서 커버 크롭에 잘려 나가는 여유 안에서만 움직여 화질 손실이 없다. 코드 상수."),
+        row("장면 안 컷 수 · 동영상(롱폼)", f"최대 {video.SCENE_SHOTS_MAX}컷", "최대 1컷", "POPORY_SCENE_SHOTS",
+            f"2 이상이면 긴 장면에서 그림을 바꾼다(문장 시작 자리, 컷당 {video.SHOT_MIN_SECONDS:g}초 이상). "
+            "그림 수가 그만큼 늘어난다 — 3이면 하루 약 48장. 쇼츠 제외."),
         row("화질 상한 · 동영상(롱폼)", f"CRF {video._LONGFORM_CRF} · 최대 {video._LONGFORM_MAXRATE}", "CRF 28 · 최대 1200k",
             "POPORY_VIDEO_CRF",
-            "최대 비트레이트는 POPORY_VIDEO_MAXRATE. 예전엔 영상 한 편이 업로드 한도(100MB)를 넘지 않게 낮게 잡았다. "
-            "지금은 큰 영상을 조각으로 나눠 올리므로 CRF 23 · 3000k 정도로 올릴 수 있다(10분에 약 220MB 이하)."),
+            "최대 비트레이트는 POPORY_VIDEO_MAXRATE. 큰 영상은 조각으로 나눠 올리므로 CRF 23 · 3000k 까지 올릴 수 있다."),
         row("화질 상한 · 쇼츠", f"CRF {video._SHORTS_CRF} · 최대 {video._SHORTS_MAXRATE}", "CRF 23 · 최대 6000k",
             "POPORY_SHORTS_CRF", "최대 비트레이트는 POPORY_SHORTS_MAXRATE."),
     ]
@@ -105,18 +107,14 @@ def _gemini_rows() -> list[dict]:
         _row("묶음 계획 낭독 속도", f"{g.PLAN_CHARS_PER_SEC:g}자/초", "8자/초", "POPORY_GEMINI_TTS_PLAN_CPS",
              "묶음 길이를 어림하는 속도(공백·부호 포함 글자). 예산 추정은 보수적인 5.3자/초를 따로 쓴다 — 예전엔 그 값으로 "
              "묶음을 나눠 9분 롱폼이 3요청이 됐다."),
-        _row("요청 형식", {"notes": "연출 지시문 + 대본(현행)", "structured": "대본만 + 짧은 연출(3.8 권장)"}.get(
-                 g.REQUEST_FORMAT, g.REQUEST_FORMAT), "연출 지시문 + 대본(현행)", "POPORY_GEMINI_TTS_FORMAT",
-             "structured 는 대본을 글자 그대로 장면마다 따로 보내고 연출은 한 줄만 붙인다. Gemini 3.8 문서는 긴 연출 지시문과 "
-             "'목소리를 유지하라'는 문구를 목소리 흔들림의 가장 흔한 원인으로 꼽는다. 비교 도구로 들어 본 뒤 바꾼다."),
+        _row("요청 형식", g.REQUEST_FORMAT, "notes", "POPORY_GEMINI_TTS_FORMAT",
+             "structured 는 대본만 보내고 연출은 한 줄만 붙인다(3.8 문서: 긴 연출 지시문이 목소리 흔들림의 주원인)."),
         _row("남성 음성", options.VOICE["male"], options.DEFAULT_MALE_VOICE, "POPORY_TTS_MALE_VOICE",
-             "'모델/화자' 형식. 화자 자리에 설계 음성 ID(voice_…)를 넣으면 매 요청이 같은 음성 기준을 따라 덜 흔들린다."),
-        _row("문장 사이 호흡", "모델 호흡 그대로(자연 호흡)" if video.NATURAL_PACING else "잘라서 고정 무음으로 다시 잇기(현행)",
-             "잘라서 고정 무음으로 다시 잇기(현행)", "POPORY_TTS_NATURAL",
-             "1 이면 Gemini 가 읽은 음성을 문장 조각으로 자르지 않고 장면 안에서는 그대로 쓴다(문장 경계는 자막 시점으로만). "
-             "비교 도구로 들어 본 뒤 바꾼다."),
+             "'모델/화자' 형식. 화자 자리에 설계 음성 ID(voice_…)를 넣을 수 있다."),
+        _row("자연 호흡", _on_off(video.NATURAL_PACING), "꺼짐", "POPORY_TTS_NATURAL",
+             "켜면 음성을 문장 조각으로 자르지 않고 장면 안에서는 모델 호흡 그대로 쓴다."),
         _row("자연 호흡 최소 숨", f"{video.NATURAL_MIN_PAUSE:g}초", "0초", "POPORY_TTS_NATURAL_MIN_PAUSE",
-             "자연 호흡일 때 문장 사이 숨이 이보다 짧으면 이 길이로 늘린다(긴 숨은 그대로). 0 이면 손대지 않는다."),
+             "자연 호흡에서 이보다 짧은 숨만 이 길이로 늘린다. 0 이면 그대로."),
         _row("장면마다 목소리 맞추기", _on_off(g.MATCH_ENABLED), "켜짐", "POPORY_GEMINI_TTS_MATCH",
              "Gemini 는 한 요청 안에서도 장면(문단)이 바뀔 때마다 음역대·밝기·음량을 바꿔 읽는다. 장면마다 재서 "
              "영상 전체 장면의 중앙값에 맞춘다(장면 안의 억양은 그대로)."),
