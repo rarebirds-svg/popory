@@ -51,8 +51,24 @@ def append_subscribe_cta(description: str) -> str:
     return f"{desc}\n\n{SUBSCRIBE_CTA}" if desc else SUBSCRIBE_CTA
 
 
-def _rules(scene_count: int, image_style_kw: str) -> str:
+def _shots_rule(shots_max: int, image_style_kw: str) -> str:
+    """장면 안에서 그림을 여러 번 바꿀 때만 붙는 규칙. shots_max 가 1 이면 빈 문자열(프롬프트가 예전과 같다)."""
+    if shots_max <= 1:
+        return ""
+    return (
+        f"- **긴 장면은 그림을 바꿉니다.** 내레이션이 4문장 이상인 장면에는 `extra_image_prompts`(영어 이미지 프롬프트 "
+        f"배열, 1~{shots_max - 1}개)를 더합니다 — 그림 한 장이 10초 넘게 머물면 화면이 멈춘 것처럼 보입니다. "
+        "내레이션이 흘러가는 순서대로, 그 대목에서 말하는 내용을 보여 주는 그림을 적습니다(첫 그림은 image_prompt, "
+        "그다음부터가 extra_image_prompts). 같은 장면의 그림들은 같은 내용의 다른 순간·다른 거리(원경 → 근경 → 사물)로 "
+        f"잡아 서로 겹치지 않게 하고, image_prompt 와 같은 규칙({image_style_kw} 톤, 글자 없음, 얼굴·손 클로즈업 금지)을 "
+        "따릅니다. 3문장 이하의 짧은 장면에는 넣지 않습니다.\n"
+    )
+
+
+def _rules(scene_count: int, image_style_kw: str, shots_max: int = 1) -> str:
     total_min = max(1, round(scene_count * 35 / 60))
+    shots_rule = _shots_rule(shots_max, image_style_kw)
+    extra_example = (', "extra_image_prompts": ["second shot, english", "third shot, english"]' if shots_max > 1 else "")
     return f"""당신은 한국어 YouTube 영상 대본 작가입니다. 주제로 슬라이드쇼형 영상의 대본을 만듭니다.
 
 ## 1. 리서치
@@ -76,7 +92,7 @@ def _rules(scene_count: int, image_style_kw: str) -> str:
 - **narration 은 장면 평균 약 35초(5~7문장)로, 전체 합계가 약 {total_min}분이 되게 씁니다.** 다만 **장면마다 길이를 다르게** 합니다 — 전환점·반전처럼 힘을 줄 대목은 2~3문장(약 15초)으로 짧게 끊고, 사례를 푸는 대목은 7~8문장(약 50초)까지 길게 씁니다. 모든 장면이 같은 길이면 리듬이 없어 지루합니다. 합계가 짧으면 영상이 설정 길이보다 짧아지니, 긴 장면을 구체적 사례·설명·맥락으로 충분히 채웁니다.
 - 각 장면에 image_prompt(그 장면을 묘사하는 영어 이미지 생성 프롬프트, 한 문장. {image_style_kw} 스타일이며 이미지 안에 글자/텍스트는 넣지 않습니다)도 포함합니다.
 - 모든 장면의 image_prompt는 색감·조명·분위기를 일관되게 유지해 한 영상처럼 보이게 합니다(같은 {image_style_kw} 톤 유지). 다만 **피사체와 구도는 장면마다 다르게** 합니다 — 책·창문·램프 같은 무난한 정물만 되풀이하지 말고, 그 장면의 내용에만 맞는 구체적인 장소·사물·시대를 그립니다.
-- image_prompt는 자연스러운 실사 장면을 묘사합니다. **사람 얼굴은 되도록 넣지 않습니다** — 이미지 생성 모델이 얼굴·눈·손을 기형으로 만드는 일이 잦아 배경으로 못 쓰게 됩니다. 사람이 꼭 필요하면 **뒷모습·실루엣·원경**으로 담아 이목구비가 드러나지 않게 하고, 그것도 어려우면 사람 대신 **사물·풍경·정물**로 장면을 표현합니다. **정면 얼굴 클로즈업과 손 클로즈업은 금지**이고, **팔짱·턱 괴기처럼 팔이 몸 앞에서 접히거나 교차하고 손이 얼굴·몸에 닿는 포즈도 금지**입니다 — 생성 모델이 팔 개수와 어깨→손 연결을 잃는 구도입니다. 사람이 나오면 팔은 자연스럽게 내리거나 벌린 자세로 둡니다.
+{shots_rule}- image_prompt는 자연스러운 실사 장면을 묘사합니다. **사람 얼굴은 되도록 넣지 않습니다** — 이미지 생성 모델이 얼굴·눈·손을 기형으로 만드는 일이 잦아 배경으로 못 쓰게 됩니다. 사람이 꼭 필요하면 **뒷모습·실루엣·원경**으로 담아 이목구비가 드러나지 않게 하고, 그것도 어려우면 사람 대신 **사물·풍경·정물**로 장면을 표현합니다. **정면 얼굴 클로즈업과 손 클로즈업은 금지**이고, **팔짱·턱 괴기처럼 팔이 몸 앞에서 접히거나 교차하고 손이 얼굴·몸에 닿는 포즈도 금지**입니다 — 생성 모델이 팔 개수와 어깨→손 연결을 잃는 구도입니다. 사람이 나오면 팔은 자연스럽게 내리거나 벌린 자세로 둡니다.
 - 흐름은 **프리후크(첫 장면) → 본문(고른 뼈대) → 정리와 오늘 할 한 가지 → 엔딩 CTA(마지막 장면)** 입니다.
 - **첫 장면은 프리후크입니다(시청자의 30~50%가 첫 15초에 이탈 여부를 정하고, 실제로 첫 30초에 절반 넘게 떠난 영상이 있습니다).** 규칙은 하나입니다. **첫 문장에 '결과'를 먼저 줍니다.** 누구의 이야기인지 소개하기 전에, 그 이야기가 어디에 도착하는지(결론·수치·대비)부터 말합니다.
   - **첫 문장은 짧은 평서문 하나로, 60자 안쪽으로 씁니다.** 결론·충격적인 수치·극적인 대비 중 하나가 그 문장 안에 들어 있어야 합니다.
@@ -107,7 +123,7 @@ def _rules(scene_count: int, image_style_kw: str) -> str:
 - description은 영상 내용을 2~3문장으로 요약만 합니다. 구독 링크·브랜딩 줄은 시스템이 자동으로 덧붙이므로 직접 넣지 마세요.
 - **title은 궁금증을 유발하는 훅을 앞에 두고 책 제목은 뒤에 배치합니다.** 형식: `{{훅}} — {{책 제목}}` (앞 15자 안에 호기심·결과·숫자 훅). 예: `140억을 만든 한 문장 — 피터 린치`. 책 제목을 앞세우지 마세요. **제목이 건 기대는 첫 장면이 바로 받아야 합니다** — 제목과 첫 문장이 서로 다른 이야기를 하면 시청자는 속았다고 느끼고 나갑니다.
 <scenes_json>
-[{{"caption": "...", "narration": "...", "image_prompt": "english description"}}, {{"caption": "...", "narration": "...", "image_prompt": "...", "card": {{"type": "stat", "value": "...", "label": "..."}}}}, ...]
+[{{"caption": "...", "narration": "...", "image_prompt": "english description"{extra_example}}}, {{"caption": "...", "narration": "...", "image_prompt": "...", "card": {{"type": "stat", "value": "...", "label": "..."}}}}, ...]
 </scenes_json>
 <video_meta>
 {{"title": "...", "description": "...", "tags": ["..."], "thumbnail_copy": "...", "thumbnail_image_prompt": "english cinematic background, no text", "story_type": "person | principles | mystery", "promise": "끝까지 본 시청자가 얻는 것 한 문장"}}
@@ -126,8 +142,8 @@ _STYLE_HEADER_LONGFORM = (_STYLE_HEADER
 
 
 def build_video_system_prompt(style_samples: list[str], scene_count: int = 8,
-                              image_style_kw: str = "photorealistic, cinematic") -> str:
-    sp = _rules(scene_count, image_style_kw)
+                              image_style_kw: str = "photorealistic, cinematic", shots_max: int = 1) -> str:
+    sp = _rules(scene_count, image_style_kw, shots_max)
     if style_samples:
         sp += _STYLE_HEADER_LONGFORM
         for i, s in enumerate(style_samples, 1):

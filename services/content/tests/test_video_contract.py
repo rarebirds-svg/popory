@@ -97,3 +97,16 @@ def test_stat_card_needs_a_number_and_fits_the_screen():
         assert "card" not in scenes[1]
     scenes, _ = parse_video(_two_scenes(card={"type": "stat", "value": "3배", "label": "가" * 50}))
     assert len(scenes[1]["card"]["label"]) == 30
+
+
+def test_extra_image_prompts_are_cleaned_or_dropped():
+    from popory_content.video_contract import normalize_extra_prompts, parse_video, EXTRA_PROMPTS_MAX
+    assert normalize_extra_prompts([" a desk ", "", 3, "a window", "x", "y"]) == ["a desk", "a window", "x"]
+    assert len(normalize_extra_prompts(["a"] * 9)) == EXTRA_PROMPTS_MAX
+    assert normalize_extra_prompts("a desk") == [] and normalize_extra_prompts(None) == []
+    text = ('<scenes_json>[{"caption":"c","narration":"n","image_prompt":"p","extra_image_prompts":["p2"," "]},'
+            '{"caption":"d","narration":"m","image_prompt":"q","extra_image_prompts":"oops"}]</scenes_json>'
+            '<video_meta>{"title":"t","description":"d"}</video_meta>')
+    scenes, _ = parse_video(text)
+    assert scenes[0]["extra_image_prompts"] == ["p2"]
+    assert "extra_image_prompts" not in scenes[1]                       # 모양이 틀리면 버린다(대본이 아니라 장식)

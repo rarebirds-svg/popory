@@ -176,3 +176,27 @@ def test_scene_pitch_match_off_is_logged_as_failure(monkeypatch):
     worker._log_scene_match("j3", {"tts": {}})
     assert [r["job"] for r in logged] == ["j1"] and logged[0]["status"] == "scene_pitch_match_failed"
     assert "ffmpeg-full" in logged[0]["error"] and "5.7" in logged[0]["error"]
+
+
+def test_extra_shot_prompts_survive_rerender_and_reuse_leftover_files(tmp_path):
+    from popory_content import rerender as rr
+    (tmp_path / "0.png").write_bytes(b"BG0")
+    (tmp_path / "0_s1.png").write_bytes(b"EX01")
+    (tmp_path / "head_0.png").write_bytes(b"x")
+    script = [{"caption": "a", "narration": "n"}]
+    meta = {"scenes": [{"caption": "a", "narration": "n", "image_prompt": "p0",
+                        "extra_image_prompts": ["p1", "p2"]}]}
+    backgrounds = rr.load_backgrounds(tmp_path, 1)
+    extras = rr.load_extra_backgrounds(tmp_path)
+    assert backgrounds == {0: b"BG0"} and extras == {"0_s1": b"EX01"}      # 추가 컷 파일은 장면 수 대조에 끼지 않는다
+    scenes = rr.build_scenes(script, meta, backgrounds, extras)
+    # 남은 파일이 있는 컷은 다시 쓰고, 없는 컷은 저장된 프롬프트로 새로 만든다
+    assert scenes[0]["extra_image_prompts"] == [f"{rr.REUSE_PREFIX}0_s1", "p2"]
+    made = []
+    fetch = rr.image_fetcher(backgrounds, lambda p: made.append(p) or b"NEW", extras)
+    assert fetch(scenes[0]["image_prompt"]) == b"BG0"
+    assert [fetch(p) for p in scenes[0]["extra_image_prompts"]] == [b"EX01", b"NEW"] and made == ["p2"]
+    # 다음 재렌더를 위해 원래 프롬프트를 남긴다(재사용 표시가 아니라)
+    assert rr.scene_records(scenes)[0]["extra_image_prompts"] == ["p1", "p2"]
+    # 첫 배경을 못 믿는 상황(장면 수가 달라짐)이면 추가 배경도 다시 쓰지 않는다
+    assert rr.build_scenes(script, meta, {}, extras)[0]["extra_image_prompts"] == ["p1", "p2"]

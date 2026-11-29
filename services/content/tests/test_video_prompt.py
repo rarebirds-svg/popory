@@ -193,3 +193,30 @@ def test_shorts_carry_one_idea_with_a_short_hook_and_no_soft_ending():
     assert "맥 빠지는 마무리" in sp
     um = build_shorts_user_message("돈의 심리학", [])
     assert "한 가지만" in um and "30자 안쪽" in um              # 가장 나중에 읽히는 자리에서 한 번 더
+
+
+def test_shot_rule_only_appears_when_cuts_are_enabled():
+    from popory_content.video_prompt import build_video_system_prompt
+    base = build_video_system_prompt([], scene_count=16)
+    assert "extra_image_prompts" not in base                            # 꺼져 있으면 프롬프트가 예전과 같다
+    assert build_video_system_prompt([], scene_count=16, shots_max=1) == base
+    on = build_video_system_prompt([], scene_count=16, shots_max=3)
+    assert "extra_image_prompts" in on and "1~2개" in on
+    assert '"extra_image_prompts": [' in on                             # 출력 예시에도 들어간다
+    assert on.count("extra_image_prompts") >= 3
+
+
+def test_generate_scenes_passes_shots_only_for_longform_when_enabled(monkeypatch):
+    from popory_content import video
+    seen = []
+
+    def builder(style_samples, scene_count=8, image_style_kw="", **kw):
+        seen.append(kw)
+        return "SP"
+
+    monkeypatch.setattr(video, "run_claude_cli", lambda **kw: ([], {}))
+    video.generate_scenes(topic="t", sources=[], style_samples=[], system_prompt_builder=builder)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    video.generate_scenes(topic="t", sources=[], style_samples=[], system_prompt_builder=builder)
+    video.generate_scenes(topic="t", sources=[], style_samples=[], system_prompt_builder=builder, feature="shorts_script")
+    assert seen == [{}, {"shots_max": 3}, {}]

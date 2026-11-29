@@ -359,6 +359,18 @@ describe("PATCH /api/content/jobs/:id/result", () => {
   });
 });
 
+describe("multipartErrorStatus", () => {
+  it("없는 업로드·잘못된 조각은 409, 그 밖(일시 오류)은 503", async () => {
+    const { multipartErrorStatus } = await import("./content_jobs");
+    expect(multipartErrorStatus(new Error("uploadPart: The specified multipart upload does not exist. (10024)"))).toBe(409);
+    expect(multipartErrorStatus(new Error("completeMultipartUpload: One or more of the specified parts could not be found. (10025)"))).toBe(409);
+    expect(multipartErrorStatus(new Error("completeMultipartUpload: All non-trailing parts must have the same size. (10048)"))).toBe(409);
+    expect(multipartErrorStatus(new Error("uploadPart: We encountered an internal error. Please try again. (10001)"))).toBe(503);
+    expect(multipartErrorStatus(new Error("Network connection lost."))).toBe(503);
+    expect(multipartErrorStatus("timeout")).toBe(503);
+  });
+});
+
 describe("video PUT/GET", () => {
   it("워커가 PUT 으로 MP4 저장, 소유자가 GET 으로 받음", async () => {
     const ck = await userCookie();
@@ -390,6 +402,75 @@ describe("video PUT/GET", () => {
     const b = await userCookie("u2", "u2@e.com");
     const res = await SELF.fetch(`https://example.com/api/content/jobs/${id}/video`, { headers: { cookie: b } });
     expect(res.status).toBe(404);
+  });
+
+  it("큰 영상은 조각으로 나눠 올리고 한 파일로 합쳐 받는다", async () => {
+    const ck = await userCookie();
+    const create = await SELF.fetch("https://example.com/api/content/jobs", { method: "POST", headers: { cookie: ck, "content-type": "application/json" }, body: JSON.stringify({ topic: "t", platform: "youtube" }) });
+    const { id } = await create.json<{ id: string }>();
+    const token = await workerToken();
+    const auth = { authorization: `Bearer ${token}` };
+    const start = await SELF.fetch(`https://example.com/api/content/jobs/${id}/video/multipart`, { method: "POST", headers: auth });
+    expect(start.status).toBe(200);
+    const { upload_id } = await start.json<{ upload_id: string }>();
+    // 마지막을 뺀 조각은 5MiB 이상이어야 한다(R2 규칙) — 5MiB 조각 하나와 꼬리 조각.
+    const first = new Uint8Array(5 * 1024 * 1024).fill(7);
+    const last = new Uint8Array([1, 2, 3]);
+    const parts: { part_number: number; etag: string }[] = [];
+    for (const [n, body] of [[1, first], [2, last]] as const) {
+      const res = await SELF.fetch(`https://example.com/api/content/jobs/${id}/video/multipart/${encodeURIComponent(upload_id)}/${n}`, {
+        method: "PUT", headers: { ...auth, "content-type": "application/octet-stream" }, body,
+      });
+      expect(res.status).toBe(200);
+      parts.push(await res.json<{ part_number: number; etag: string }>());
+    }
+    const done = await SELF.fetch(`https://example.com/api/content/jobs/${id}/video/multipart/${encodeURIComponent(upload_id)}/complete`, {
+      method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ parts }),
+    });
+    expect(done.status).toBe(200);
+    expect((await done.json<{ size: number }>()).size).toBe(first.length + last.length);
+    // 답이 유실돼 워커가 끝내기를 다시 보내도(업로드 ID 는 이미 사라졌다) 크기가 맞으면 성공으로 답한다
+    const again = await SELF.fetch(`https://example.com/api/content/jobs/${id}/video/multipart/${encodeURIComponent(upload_id)}/complete`, {
+      method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ parts, size: first.length + last.length }),
+    });
+    expect(again.status).toBe(200);
+    expect(await again.json()).toMatchObject({ ok: true, replay: true });
+    // 크기가 다르면(다른 영상) 성공으로 치지 않는다
+    const wrong = await SELF.fetch(`https://example.com/api/content/jobs/${id}/video/multipart/${encodeURIComponent(upload_id)}/complete`, {
+      method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ parts, size: 123 }),
+    });
+    expect(wrong.status).toBe(409);
+    const get = await SELF.fetch(`https://example.com/api/content/jobs/${id}/video`, { headers: { cookie: ck } });
+    const got = new Uint8Array(await get.arrayBuffer());
+    expect(got.length).toBe(first.length + last.length);
+    expect(got[0]).toBe(7);
+    expect(Array.from(got.slice(-3))).toEqual([1, 2, 3]);
+    expect(get.headers.get("content-type")).toBe("video/mp4");
+  });
+
+  it("조각 업로드는 서비스 JWT 가 필요하고 잘못된 요청을 거른다", async () => {
+    const ck = await userCookie();
+    const create = await SELF.fetch("https://example.com/api/content/jobs", { method: "POST", headers: { cookie: ck, "content-type": "application/json" }, body: JSON.stringify({ topic: "t", platform: "youtube" }) });
+    const { id } = await create.json<{ id: string }>();
+    const base = `https://example.com/api/content/jobs/${id}/video/multipart`;
+    expect((await SELF.fetch(base, { method: "POST" })).status).toBe(401);
+    expect((await SELF.fetch(base, { method: "POST", headers: { cookie: ck } })).status).toBe(401);   // 사용자 쿠키로는 안 된다
+    const token = await workerToken();
+    const auth = { authorization: `Bearer ${token}` };
+    expect((await SELF.fetch("https://example.com/api/content/jobs/none/video/multipart", { method: "POST", headers: auth })).status).toBe(404);
+    const { upload_id } = await (await SELF.fetch(base, { method: "POST", headers: auth })).json<{ upload_id: string }>();
+    const u = encodeURIComponent(upload_id);
+    expect((await SELF.fetch(`${base}/${u}/0`, { method: "PUT", headers: auth, body: new Uint8Array([1]) })).status).toBe(400);
+    expect((await SELF.fetch(`${base}/${u}/abc`, { method: "PUT", headers: auth, body: new Uint8Array([1]) })).status).toBe(400);
+    expect((await SELF.fetch(`${base}/${u}/complete`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ parts: [] }) })).status).toBe(400);
+    // 올린 적 없는 조각으로 끝내려 하면 실패를 알린다(워커가 처음부터 다시 올린다)
+    expect((await SELF.fetch(`${base}/${u}/complete`, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ parts: [{ part_number: 1, etag: "nope" }] }) })).status).toBe(409);
+    // 이미 정리된(없는) 업로드에 조각을 보내면 409 — 다시 보내도 같다는 뜻이다
+    await SELF.fetch(`${base}/${u}`, { method: "DELETE", headers: auth });
+    expect((await SELF.fetch(`${base}/${u}/1`, { method: "PUT", headers: auth, body: new Uint8Array([1]) })).status).toBe(409);
+    // 정리는 여러 번 와도 된다
+    expect((await SELF.fetch(`${base}/${u}`, { method: "DELETE", headers: auth })).status).toBe(200);
+    expect((await SELF.fetch(`${base}/${u}`, { method: "DELETE", headers: auth })).status).toBe(200);
   });
 
   it("서비스 JWT(content-worker)로 GET video 허용", async () => {

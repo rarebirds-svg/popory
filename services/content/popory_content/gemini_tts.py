@@ -34,6 +34,23 @@ STYLE = os.environ.get("POPORY_GEMINI_TTS_STYLE") or (
     "Do not add any sounds, words or breaths that are not in the transcript."
 )
 
+# 요청 형식(2026-11).
+#   notes      — 현행. 연출 지시문과 대본을 한 텍스트에 담는다(Gemini 3.1 TTS 시절 방식).
+#   structured — Gemini 3.8 TTS 권장 형식. 대본은 글자 그대로 장면마다 part 하나로 보내고, 연출은
+#                speech_metadata.style 에 짧게만 둔다.
+# 공식 문서(ai.google.dev speech-generation "Consistency across generations", 2026-11-29 확인)는 **긴 Director's Notes
+# 와 "목소리를 유지하라"는 문구를 목소리 흔들림(voice drift)의 가장 흔한 원인**으로 꼽는다 — 위 STYLE 이 바로 그 형식이다
+# ("Keep exactly the same voice …"). 3.8 은 음성 기준(화자 ID)에 먼저 닻을 내리도록 학습돼 지시문이 길수록 흔들린다.
+# 기본값은 귀로 확인하기 전까지 notes 그대로 둔다(scripts/compare_voices.py 가 두 형식을 나란히 들려준다).
+REQUEST_FORMAT = (os.environ.get("POPORY_GEMINI_TTS_FORMAT") or "notes").strip().lower()
+# structured 형식의 연출 한 줄. 짧게 — 나이·성별·억양 같은 화자 속성은 여기 넣지 않는다(문서: 화자를 고르거나
+# 설계 음성을 만들 것). 빈 문자열이면 speech_metadata 를 아예 붙이지 않는다(설계 음성일 때 권장).
+_turn_style = os.environ.get("POPORY_GEMINI_TTS_TURN_STYLE")
+TURN_STYLE = ("warm, calm storytelling at an unhurried pace" if _turn_style is None else _turn_style).strip()
+# 설계 음성(Voice design)·복제 음성 ID 접두사 — prebuiltVoiceConfig 가 아니라 voiceConfig.voice 로 보낸다.
+CUSTOM_VOICE_PREFIXES = ("voice_", "voicekey_")
+VOICES_URL = "https://generativelanguage.googleapis.com/v1beta/voices"
+
 # 비용 상한. 출력(오디오) 단가 $/1M 토큰은 2026-10-04 cloud.google.com/text-to-speech/pricing 직접 확인 —
 # 3.8 Flash TTS 는 2026-12-31 까지 9, 2027-01-01 부터 18. 오디오는 초당 25토큰. 입력 텍스트는 출력의 1/20
 # 수준이라 여유분(INPUT_OVERHEAD)으로만 잡는다. 월 상한 기본 $9 는 AI Pro 크레딧 $10 안쪽.
@@ -157,15 +174,112 @@ def record(seconds: float, requests_made: int, today: "datetime.date | None" = N
         pass  # 장부 기록 실패가 영상 생성을 막으면 안 된다 — 상한 판정만 느슨해진다
 
 
-def payload(text: str, speaker: str, style: str = STYLE) -> dict:
-    """연출 지시와 대본을 머리표로 나눠 한 텍스트에 담는다 — 지시문을 소리 내 읽지 않게."""
+def _voice_config(speaker: str, structured: bool) -> dict:
+    if structured or speaker.startswith(CUSTOM_VOICE_PREFIXES):
+        return {"voice": speaker}
+    return {"prebuiltVoiceConfig": {"voiceName": speaker}}
+
+
+def payload(text: str, speaker: str, style: str = STYLE, fmt: "str | None" = None,
+            turn_style: "str | None" = None) -> dict:
+    """합성 요청 본문. fmt 가 None 이면 REQUEST_FORMAT.
+
+    notes: 연출 지시와 대본을 머리표로 나눠 한 텍스트에 담는다 — 지시문을 소리 내 읽지 않게.
+    structured: 빈 줄로 나뉜 문단(장면)마다 part 하나. 대본은 글자 그대로, 연출은 speech_metadata.style 에만."""
+    fmt = REQUEST_FORMAT if fmt is None else fmt
+    if fmt == "structured":
+        ts = (TURN_STYLE if turn_style is None else turn_style).strip()
+        parts = []
+        for para in [p.strip() for p in text.split("\n\n") if p.strip()] or [text]:
+            part: dict = {"text": para}
+            if ts:
+                part["speech_metadata"] = {"style": ts}
+            parts.append(part)
+        return {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {"voiceConfig": _voice_config(speaker, True)},
+            },
+        }
     return {
         "contents": [{"parts": [{"text": f"### DIRECTOR'S NOTES\n{style}\n\n#### TRANSCRIPT\n{text}"}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
-            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": speaker}}},
+            "speechConfig": {"voiceConfig": _voice_config(speaker, False)},
         },
     }
+
+
+def dialogue_payload(turns: "list[tuple[str, str]]", voices: "dict[str, str]",
+                     styles: "dict[str, str] | None" = None) -> dict:
+    """두 사람 대화 합성 요청. turns 는 [(화자 이름, 대사)], voices 는 화자 이름 → 음성(최대 두 명).
+    Gemini 3.8 형식 — 차례마다 part 하나, 화자는 speech_metadata.speaker 로."""
+    styles = styles or {}
+    parts = []
+    for speaker, line in turns:
+        meta = {"speaker": speaker}
+        if styles.get(speaker):
+            meta["style"] = styles[speaker]
+        parts.append({"text": line, "speech_metadata": meta})
+    return {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"multiSpeakerVoiceConfig": {"speakerVoiceConfigs": [
+                {"speaker": name, "voiceConfig": _voice_config(voice, False)} for name, voice in voices.items()
+            ]}},
+        },
+    }
+
+
+def _riff_pcm(data: bytes) -> "tuple[bytes, int] | None":
+    """RIFF/WAVE 바이트에서 (PCM, 샘플레이트). 16비트 모노가 아니면 None. 머리의 길이 필드가 틀려도(스트리밍으로
+    만든 WAV 는 0 이나 0xFFFFFFFF 를 적는다) data 청크 뒤를 끝까지 읽는다."""
+    rate, ok = 24000, False
+    pos = 12
+    while pos + 8 <= len(data):
+        cid = data[pos:pos + 4]
+        size = int.from_bytes(data[pos + 4:pos + 8], "little")
+        body = pos + 8
+        if cid == b"fmt " and body + 16 <= len(data):
+            channels = int.from_bytes(data[body + 2:body + 4], "little")
+            rate = int.from_bytes(data[body + 4:body + 8], "little") or 24000
+            bits = int.from_bytes(data[body + 14:body + 16], "little")
+            ok = channels == 1 and bits == 16
+        elif cid == b"data":
+            if not ok:
+                return None
+            end = body + size if 0 < size <= len(data) - body else len(data)
+            return data[body:end], rate
+        pos = body + size + (size & 1)
+    return None
+
+
+def decode_audio(parts: list) -> tuple[bytes, int]:
+    """응답 parts 의 오디오를 (16비트 모노 PCM, 샘플레이트)로. 오디오가 없거나 읽을 수 없으면 ValueError.
+
+    Gemini 3.8 TTS 는 단건 요청에 RIFF 머리가 붙은 WAV 를 기본으로 돌려준다(3.1 은 머리 없는 PCM —
+    공식 이전 안내 5항). 머리를 소리로 읽지 않게 벗긴다. 오디오 part 가 여럿이면 순서대로 잇는다."""
+    out, rate = b"", 0
+    for part in parts or []:
+        inline = part.get("inlineData") if isinstance(part, dict) else None
+        if not isinstance(inline, dict) or not inline.get("data"):
+            continue
+        data = base64.b64decode(inline["data"])
+        if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+            got = _riff_pcm(data)
+            if got is None:
+                raise ValueError("WAV 를 읽지 못함(16비트 모노가 아님)")
+            pcm, r = got
+        else:
+            pcm, r = data, _pcm_rate(inline.get("mimeType", ""))
+        if rate and r != rate:
+            raise ValueError("오디오 조각의 샘플레이트가 서로 다름")
+        out, rate = out + pcm, r
+    if not out:
+        raise ValueError("오디오 없음")
+    return out[: len(out) // 2 * 2], rate
 
 
 def _pcm_rate(mime: str) -> int:
@@ -177,12 +291,12 @@ class GeminiTTSError(Exception):
     pass
 
 
-def synthesize_scene(text: str, voice: str) -> tuple[bytes, int]:
-    """정규화된 장면 원고 → (16비트 모노 PCM, 샘플레이트). 실패하면 GeminiTTSError(이유)."""
+def _post_audio(model: str, body: dict) -> tuple[bytes, int]:
+    """합성 요청을 보내 (16비트 모노 PCM, 샘플레이트)를 받는다. 일시적 실패는 간격을 두고 다시 보내고,
+    쓴 요청 수·오디오 길이를 장부에 적는다. 실패하면 GeminiTTSError(이유)."""
     key = os.environ.get("GEMINI_API_KEY")
     if not key:
         raise GeminiTTSError("GEMINI_API_KEY 미설정")
-    model, speaker = parse_voice(voice)
     last = ""
     made = 0
     for attempt in range(ATTEMPTS):
@@ -191,18 +305,16 @@ def synthesize_scene(text: str, voice: str) -> tuple[bytes, int]:
         made += 1
         try:
             resp = requests.post(API_URL.format(model=model), params={"key": key},
-                                 json=payload(text, speaker), timeout=TIMEOUT_SECONDS)
+                                 json=body, timeout=TIMEOUT_SECONDS)
         except requests.RequestException as e:
             last = f"요청 실패 — {e}"
             continue
         if resp.status_code == 200:
             try:
-                inline = resp.json()["candidates"][0]["content"]["parts"][0]["inlineData"]
-                pcm = base64.b64decode(inline["data"])
+                pcm, rate = decode_audio(resp.json()["candidates"][0]["content"]["parts"])
             except (KeyError, IndexError, TypeError, ValueError):
                 last = "응답에 오디오 없음"
                 continue
-            rate = _pcm_rate(inline.get("mimeType", ""))
             record(len(pcm) / 2 / rate, made)
             return pcm, rate
         last = _explain(resp.status_code, resp.text)
@@ -210,6 +322,56 @@ def synthesize_scene(text: str, voice: str) -> tuple[bytes, int]:
             break
     record(0.0, made, error=last)
     raise GeminiTTSError(last)
+
+
+def synthesize_scene(text: str, voice: str, *, fmt: "str | None" = None, style: "str | None" = None,
+                     turn_style: "str | None" = None) -> tuple[bytes, int]:
+    """정규화된 장면 원고 → (16비트 모노 PCM, 샘플레이트). 실패하면 GeminiTTSError(이유).
+    fmt·style·turn_style 은 비교 도구가 요청 형식을 바꿔 들어 볼 때만 준다(None 이면 모듈 설정)."""
+    model, speaker = parse_voice(voice)
+    return _post_audio(model, payload(text, speaker, STYLE if style is None else style, fmt, turn_style))
+
+
+def synthesize_dialogue(turns: "list[tuple[str, str]]", voices: "dict[str, str]", model: str,
+                        styles: "dict[str, str] | None" = None) -> tuple[bytes, int]:
+    """두 사람 대화 → (PCM, 샘플레이트). turns 의 대사는 정규화된 원고, voices 는 화자 이름 → 음성(두 명까지)."""
+    return _post_audio(model, dialogue_payload(turns, voices, styles))
+
+
+def design_voice(description: str, display_name: str, *, model: str = "gemini-3.8-flash-tts",
+                 gender: str = "male", language_code: str = "ko-KR") -> tuple[str, "tuple[bytes, int] | None"]:
+    """말로 묘사한 화자를 프로젝트에 저장하고 (voice_… ID, 미리듣기 (PCM, 샘플레이트) 또는 None)를 돌려준다.
+
+    설계 음성은 매 요청이 같은 음성 기준에 닻을 내리므로 장면·요청이 바뀌어도 목소리가 덜 흔들린다(공식 문서의
+    권장 방식). ID 는 한 번 만들어 POPORY_TTS_MALE_VOICE 에 "모델/voice_…" 로 넣어 계속 쓴다."""
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        raise GeminiTTSError("GEMINI_API_KEY 미설정")
+    body = {"store": True, "voice": {"model": model, "type": "prompted", "display_name": display_name,
+                                     "gender": gender, "language_code": language_code,
+                                     "prompted": {"input": description}}}
+    try:
+        resp = requests.post(VOICES_URL, headers={"x-goog-api-key": key}, json=body, timeout=TIMEOUT_SECONDS)
+    except requests.RequestException as e:
+        raise GeminiTTSError(f"요청 실패 — {e}") from e
+    if resp.status_code != 200:
+        raise GeminiTTSError(_explain(resp.status_code, resp.text))
+    try:
+        data = resp.json()
+        voice_id = str(data.get("id") or data.get("voice", {}).get("id") or "")
+    except (ValueError, AttributeError) as e:
+        raise GeminiTTSError("응답을 읽지 못함") from e
+    if not voice_id:
+        raise GeminiTTSError(f"응답에 voice ID 없음 — {resp.text[:200]}")
+    sample = None
+    audio = data.get("sample_audio") or data.get("sampleAudio") or {}
+    if isinstance(audio, dict) and audio.get("data"):
+        try:
+            sample = decode_audio([{"inlineData": {"data": audio["data"],
+                                                   "mimeType": audio.get("mime_type") or audio.get("mimeType") or ""}}])
+        except ValueError:
+            sample = None
+    return voice_id, sample
 
 
 def _explain(status: int, body: str) -> str:
@@ -515,12 +677,9 @@ def split_sentences(pcm: bytes, rate: int, weights: list[int],
     return [_cut(samples, gain, a, b, rate) for a, b in pieces]
 
 
-def split_chunk(pcm: bytes, rate: int, scene_weights: "list[list[int]]",
-                stats: "dict | None" = None) -> "list[list[bytes] | None] | None":
-    """여러 장면을 한 번에 합성한 PCM 을 장면별·문장별 조각으로. 묶음 전체 문장을 한꺼번에 정렬한다(장면 경계를
-    따로 먼저 찾지 않는다 — 모델이 장면 사이에서 늘 더 길게 쉬지는 않는다). 말빠르기가 주변과 SUSPECT_RATIO 보다
-    크게 다른 조각이 있는 장면은 None(호출측이 그 장면만 다시 합성) — 모델이 문장을 건너뛰었을 수 있다.
-    정렬 자체가 안 되면(숨이 문장 수보다 적음) None. stats 를 주면 가장 벗어난 말빠르기 비를 채운다(진단용)."""
+def _align_scenes(pcm: bytes, rate: int, scene_weights: "list[list[int]]", stats: "dict | None"):
+    """묶음 전체 문장을 한꺼번에 정렬한다(장면 경계를 따로 먼저 찾지 않는다 — 모델이 장면 사이에서 늘 더 길게
+    쉬지는 않는다). (샘플, 음량 배율, 문장 조각, 장면별 문장 인덱스와 믿을 만한지) — 정렬이 안 되면 None."""
     prep = _prepare(pcm, rate)
     if prep is None:
         return None
@@ -540,16 +699,98 @@ def split_chunk(pcm: bytes, rate: int, scene_weights: "list[list[int]]",
         stats["max_ratio"] = round(max(stats.get("max_ratio", 0.0), max(judged)), 2)
     gain = _speech_gain(samples, flags, frame)
     bounds = SUSPECT_RATIO if len(scene_weights) > 1 else ACCEPT_RATIO
-    out: "list[list[bytes] | None]" = []
+    scenes: "list[tuple[range, bool]]" = []
     pos = 0
     for sc in scene_weights:
         idx = range(pos, pos + len(sc))
         pos += len(sc)
-        if len(sc) > 1 and not _plausible([ratios[k] for k in idx], [flat[k] for k in idx], bounds):
+        trusted = len(sc) <= 1 or _plausible([ratios[k] for k in idx], [flat[k] for k in idx], bounds)
+        scenes.append((idx, trusted))
+    return samples, gain, pieces, scenes
+
+
+def split_chunk(pcm: bytes, rate: int, scene_weights: "list[list[int]]",
+                stats: "dict | None" = None) -> "list[list[bytes] | None] | None":
+    """여러 장면을 한 번에 합성한 PCM 을 장면별·문장별 조각으로. 말빠르기가 주변과 SUSPECT_RATIO 보다
+    크게 다른 조각이 있는 장면은 None(호출측이 그 장면만 다시 합성) — 모델이 문장을 건너뛰었을 수 있다.
+    정렬 자체가 안 되면(숨이 문장 수보다 적음) None. stats 를 주면 가장 벗어난 말빠르기 비를 채운다(진단용)."""
+    got = _align_scenes(pcm, rate, scene_weights, stats)
+    if got is None:
+        return None
+    samples, gain, pieces, scenes = got
+    return [[_cut(samples, gain, *pieces[k], rate) for k in idx] if trusted else None for idx, trusted in scenes]
+
+
+def split_scenes(pcm: bytes, rate: int, scene_weights: "list[list[int]]", stats: "dict | None" = None,
+                 ) -> "list[tuple[bytes, list[tuple[float, float]]] | None] | None":
+    """여러 장면을 한 번에 합성한 PCM 을 장면별로만 나눈다 — **장면 안은 모델이 낸 호흡 그대로 이어 둔다**
+    (자연 호흡 방식). 문장 조각으로 잘라 고정 무음으로 다시 잇지 않으므로 숨·억양 흐름이 끊기지 않는다.
+
+    장면마다 (PCM, 문장 사이 숨 [(시작 초, 끝 초)] — 장면 오디오 처음 기준)을 돌려준다. 숨 위치는 자막 시점으로만
+    쓴다. 문장 정렬이 미덥지 않은 장면은 None(장면 경계 자체가 문장 중간일 수 있어 호출측이 그 장면만 다시 합성)."""
+    got = _align_scenes(pcm, rate, scene_weights, stats)
+    if got is None:
+        return None
+    samples, gain, pieces, scenes = got
+    out: "list[tuple[bytes, list[tuple[float, float]]] | None]" = []
+    for idx, trusted in scenes:
+        if not trusted:
             out.append(None)
             continue
-        out.append([_cut(samples, gain, *pieces[k], rate) for k in idx])
+        a, b = pieces[idx[0]][0], pieces[idx[-1]][1]
+        cuts = [((pieces[k][1] - a) / rate, (pieces[k + 1][0] - a) / rate) for k in idx[:-1]]
+        out.append((_cut(samples, gain, a, b, rate), cuts))
     return out
+
+
+STRETCH_FADE_MS = 8
+
+
+def stretch_pauses(pcm: bytes, rate: int, cuts: "list[tuple[float, float]]",
+                   min_s: float) -> "tuple[bytes, list[tuple[float, float]]]":
+    """문장 사이 숨이 min_s 보다 짧으면 그 숨의 가장 조용한 자리에 무음을 끼워 min_s 로 늘린다. (새 PCM, 옮겨진 숨).
+
+    모델이 낸 호흡의 길고 짧음은 그대로 두고 너무 급한 곳만 늦춘다 — 모든 간격을 같은 길이로 맞추면 다시
+    기계적으로 들린다. 끼우는 자리 앞뒤는 짧게 줄였다 키워, 숨소리가 뚝 끊기지 않게 한다."""
+    if min_s <= 0 or not cuts:
+        return pcm, list(cuts)
+    samples = array("h")
+    samples.frombytes(pcm[: len(pcm) // 2 * 2])
+    frame = max(1, rate * FRAME_MS // 1000)
+    fade = max(1, rate * STRETCH_FADE_MS // 1000)
+    out = array("h")
+    moved: "list[tuple[float, float]]" = []
+    prev, added = 0, 0
+    for a_s, b_s in cuts:
+        a, b = int(a_s * rate), int(b_s * rate)
+        a, b = max(prev, min(a, len(samples))), max(prev, min(b, len(samples)))
+        need = int(round(min_s * rate)) - (b - a)
+        if need <= 0 or b - a < 2 * frame:
+            moved.append(((a + added) / rate, (b + added) / rate))
+            continue
+        # 숨 구간에서 가장 조용한 10ms 를 찾아 그 한가운데에 끼운다(숨소리 한복판을 가르지 않게).
+        best, at = None, (a + b) // 2
+        for f in range(a, b - frame + 1, frame):
+            e = sum(x * x for x in samples[f:f + frame])
+            if best is None or e < best:
+                best, at = e, f + frame // 2
+        head = samples[prev:at]
+        n = min(fade, len(head))
+        for i in range(n):
+            j = len(head) - 1 - i
+            head[j] = int(head[j] * i / n)
+        out.extend(head)
+        out.extend([0] * need)
+        tail_n = min(fade, b - at)
+        tail = samples[at:at + tail_n]
+        for i in range(tail_n):
+            tail[i] = int(tail[i] * i / tail_n)
+        out.extend(tail)
+        prev = at + tail_n
+        moved.append(((a + added) / rate, (b + added + need) / rate))
+        added += need
+    out.extend(samples[prev:])
+    return out.tobytes(), moved
 
 
 def sentence_cuts(pcm: bytes, rate: int, weights: list[int]) -> "list[tuple[float, float]] | None":

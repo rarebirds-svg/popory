@@ -214,3 +214,91 @@ def test_qwen_only_run_does_not_need_api_key(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["compare_voices.py", "--voices", "qwen-design"])
     cv.main()
     assert list(tmp_path.glob("Downloads/popory_voice_ab/*/index.html"))
+
+
+# --- 방식 비교(--methods) ---
+
+def _tone_pcm(text, rate=24000):
+    """문장마다 소리, 사이에 숨을 둔 가짜 합성 결과(장면은 빈 줄로 나뉜다)."""
+    import math
+    import re
+    from array import array
+    a = array("h", [0] * int(rate * 0.1))
+    for para in text.split("\n\n"):
+        sents = [x for x in re.findall(r"[^.?!]+[.?!]", para) if x.strip()]
+        for k, x in enumerate(sents):
+            sec = max(0.5, 0.05 * len(x.strip()))
+            a.extend(int(8000 * math.sin(2 * math.pi * 150 * t / rate)) for t in range(int(rate * sec)))
+            a.extend([0] * int(rate * (0.8 if k == len(sents) - 1 else 0.3)))
+    return a.tobytes(), rate
+
+
+def test_methods_cover_current_recommended_and_natural():
+    for alias in cv.METHOD_PICKS + cv.ELEVEN_PICKS:
+        assert alias in cv.METHODS
+    current = cv.METHODS["m-current"][3]
+    assert current == {"fmt": "notes", "natural": False}          # ①은 지금 영상에 나가는 방식 그대로여야 기준이 된다
+    assert cv.METHODS["m-natural"][3] == {"fmt": "structured", "natural": True}
+    assert {cv.METHODS[a][2] for a in cv.METHOD_PICKS} == {"pipeline", "dialogue"}
+    assert len(cv.SCENES_SAMPLE) >= 3                             # 장면이 여럿이어야 챕터별 목소리 차이가 들린다
+    assert {who for who, _ in cv.DIALOGUE_SAMPLE} == {"진행", "손님"}
+
+
+@pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="ffmpeg 필요")
+def test_methods_run_builds_page_with_drift_and_failures(monkeypatch, tmp_path):
+    monkeypatch.setattr(cv.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cv.gemini_tts, "LEDGER", tmp_path / "ledger.json")
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    seen = []
+
+    def synth(text, voice, **kw):
+        seen.append((voice, kw))
+        return _tone_pcm(text)
+
+    monkeypatch.setattr(cv.gemini_tts, "synthesize_scene", synth)
+
+    def no_dialogue(*a, **k):
+        raise cv.gemini_tts.GeminiTTSError("400 multi-speaker <unsupported>")
+
+    monkeypatch.setattr(cv.gemini_tts, "synthesize_dialogue", no_dialogue)
+    extra = tmp_path / "outside.wav"
+    cv.gemini_tts.write_wav(_tone_pcm("바깥에서 만든 소리입니다.")[0], 24000, extra)
+    monkeypatch.setattr("sys.argv", ["compare_voices.py", "--methods", "--only", "m-current,m-natural-raw,m-dialogue",
+                                     "--design-id", "voice_abc", "--extra", f"수퍼톤={extra}"])
+    cv.main()
+    out_dir = next(tmp_path.glob("Downloads/popory_voice_ab/*"))
+    page = (out_dir / "index.html").read_text(encoding="utf-8")
+    assert len(list(out_dir.glob("*_pipeline.mp3"))) == 3          # ① · ⑥ · 설계 음성
+    assert not list(out_dir.glob("_work_*"))                       # 작업 폴더는 지운다
+    # 요청 형식과 음성이 후보마다 다르게 나갔다
+    assert seen[0] == ("gemini-3.8-flash-tts/Iapetus", {"fmt": "notes"})
+    assert seen[1] == ("gemini-3.8-flash-tts/Iapetus", {"fmt": "structured"})
+    assert seen[2] == ("gemini-3.8-flash-tts/voice_abc", {"fmt": "structured", "turn_style": ""})
+    assert "장면 사이 음높이 폭" in page and "반음" in page
+    assert "만들지 못한 후보" in page and "&lt;unsupported&gt;" in page   # 대담형 실패 이유가 페이지에 남는다
+    assert "수퍼톤" in page and "이름 가리고 섞어 듣기" in page
+
+
+def test_methods_reject_non_gemini_voice(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["compare_voices.py", "--methods", "--voice", "ko-KR-Neural2-C"])
+    with pytest.raises(SystemExit) as e:
+        cv.main()
+    assert e.value.code == 2 and "gemini-" in capsys.readouterr().err
+
+
+def test_design_voice_command_prints_id_and_env_line(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cv.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cv.gemini_tts, "design_voice",
+                        lambda desc, name, model="m": ("voice_new", (b"\x01\x00" * 100, 24000)))
+    monkeypatch.setattr("sys.argv", ["compare_voices.py", "--design-voice"])
+    cv.main()
+    out = capsys.readouterr().out
+    assert "voice_new" in out and "POPORY_TTS_MALE_VOICE=gemini-3.8-flash-tts/voice_new" in out
+    assert (tmp_path / "Downloads" / "popory_voice_ab" / "voice_new_preview.wav").exists()
+
+
+def test_extra_requires_name_and_existing_file(tmp_path):
+    with pytest.raises(cv.SynthError):
+        cv.add_extra("이름만", tmp_path, 1)
+    with pytest.raises(cv.SynthError):
+        cv.add_extra(f"이름={tmp_path / 'none.mp3'}", tmp_path, 1)
