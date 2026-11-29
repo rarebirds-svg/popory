@@ -113,6 +113,22 @@ def _release(client, job_id: str) -> None:
                               "job": job_id, "error": str(e)[:200]})
 
 
+# 영상 올리기. 한 요청 본문은 Cloudflare 엣지 한도(100MB)를 넘지 못한다 — 이 한도에 맞추느라 롱폼을 1.2Mbps 로 눌러
+# 인코딩해 왔다(video._x264_q). 이 크기를 넘는 영상은 조각으로 나눠 올린다(포털 API 가 조각 업로드를 지원해야 한다).
+# 기본 인코딩 설정에서는 영상이 이 크기를 넘지 않으므로 예전과 똑같이 한 번에 올라간다 — 화질 상한
+# (POPORY_VIDEO_CRF·POPORY_VIDEO_MAXRATE)을 올린 뒤에야 조각 경로를 탄다.
+VIDEO_SINGLE_PUT_MAX_BYTES = int(os.environ.get("POPORY_VIDEO_SINGLE_PUT_MB", "90")) * 1024 * 1024
+# R2 규칙: 마지막을 뺀 조각은 5MiB 이상이고 크기가 같아야 한다. 조각 하나도 엣지 한도 안이어야 한다.
+VIDEO_PART_BYTES = max(5, min(90, int(os.environ.get("POPORY_VIDEO_PART_MB", "32")))) * 1024 * 1024
+
+
+def _upload_video(client, job_id: str, mp4: Path) -> None:
+    if mp4.stat().st_size <= VIDEO_SINGLE_PUT_MAX_BYTES:
+        client.put_binary(f"/api/content/jobs/{job_id}/video", data=mp4.read_bytes(), content_type="video/mp4")
+        return
+    client.put_video_multipart(job_id, mp4, part_bytes=VIDEO_PART_BYTES)
+
+
 def run_once(client) -> bool:
     """큐에서 한 건 처리. 처리했으면 True, 큐가 비었으면 False."""
     data = client.post("/api/content/jobs/claim", json=None)
@@ -146,7 +162,7 @@ def run_once(client) -> bool:
             _log_tts_fallback(job_id, meta)
             _log_sync(job_id, meta)
             _log_scene_match(job_id, meta)
-            client.put_binary(f"/api/content/jobs/{job_id}/video", data=mp4.read_bytes(), content_type="video/mp4")
+            _upload_video(client, job_id, mp4)
             _store_subtitles(client, job_id, cues)
             script = "\n\n".join(f"[{s['caption']}]\n{s['narration']}" for s in scenes)
             _maybe_put_thumbnail(client, job_id, meta, portrait=False, anchor=anchor)
@@ -168,7 +184,7 @@ def run_once(client) -> bool:
             _log_tts_fallback(job_id, meta)
             _log_sync(job_id, meta)
             _log_scene_match(job_id, meta)
-            client.put_binary(f"/api/content/jobs/{job_id}/video", data=mp4.read_bytes(), content_type="video/mp4")
+            _upload_video(client, job_id, mp4)
             _store_subtitles(client, job_id, cues)
             script = "\n\n".join(f"[{s['caption']}]\n{s['narration']}" for s in scenes)
             _maybe_put_thumbnail(client, job_id, meta, portrait=True, anchor=anchor)
@@ -319,7 +335,7 @@ def _rerender_video(client, job: dict, draft: str | None, portrait: bool) -> Non
                           "commit": meta["worker_commit"],
                           "reused_backgrounds": len(backgrounds), "scenes": len(scenes),
                           "voice": meta["tts"].get("voice")})
-    client.put_binary(f"/api/content/jobs/{job_id}/video", data=mp4.read_bytes(), content_type="video/mp4")
+    _upload_video(client, job_id, mp4)
     _store_subtitles(client, job_id, cues)
     _finalize_video(client, job_id, draft, meta, img_missing, img_total)
 

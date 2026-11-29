@@ -1,6 +1,8 @@
 # portal API HTTP 호출 헬퍼. Bearer 자동 부착 + 응답 → CLI exit code 매핑.
 import time
+from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 import requests
 
@@ -51,6 +53,61 @@ class PortalClient:
         if resp.status_code >= 400:
             raise PortalError(f"video upload {resp.status_code}: {resp.text[:200]}", exit_code=4)
         return resp.json() if resp.content else {}
+
+    def put_video_multipart(self, job_id: str, path: Path, *, part_bytes: int = 32 * 1024 * 1024,
+                            attempts: int = 3) -> Any:
+        """큰 영상을 같은 크기의 조각으로 나눠 올린다(R2 multipart). 한 요청 본문이 엣지 한도(100MB)를 넘지 못해
+        put_binary 로는 큰 파일을 올릴 수 없다. 조각 하나가 실패하면 그 조각만 다시 보내고, 끝내 안 되면
+        올리던 것을 정리한 뒤 실패를 알린다(반쯤 올라간 영상이 남지 않는다 — 합치기 전에는 기존 영상이 그대로다)."""
+        base = f"/api/content/jobs/{job_id}/video/multipart"
+        try:
+            start = self._call("POST", base, body=None)
+        except PortalError as e:
+            if "404" in str(e):
+                size_mb = path.stat().st_size / 1024 / 1024
+                raise PortalError(f"조각 업로드를 시작하지 못함(404) — 포털 API 가 아직 조각 업로드를 지원하지 않으면 "
+                                  f"API 를 먼저 배포하거나 영상 품질 상한을 낮출 것(영상 {size_mb:.0f}MB)", exit_code=4) from e
+            raise
+        upload = f"{base}/{quote(str(start['upload_id']), safe='')}"
+        parts: list[dict] = []
+        try:
+            with path.open("rb") as f:
+                number = 0
+                while True:
+                    chunk = f.read(part_bytes)
+                    if not chunk:
+                        break
+                    number += 1
+                    parts.append(self._put_part(f"{upload}/{number}", chunk, attempts))
+            if not parts:
+                raise PortalError("빈 영상 파일", exit_code=4)
+            return self._call("POST", f"{upload}/complete", body={"parts": parts})
+        except Exception:
+            try:
+                self._call("DELETE", upload, body=None)
+            except PortalError:
+                pass  # 정리 실패는 삼킨다 — 끝내지 않은 업로드는 R2 가 7일 뒤 스스로 지운다
+            raise
+
+    def _put_part(self, path: str, chunk: bytes, attempts: int) -> dict:
+        url = f"{self.base_url}{path}"
+        last = ""
+        for i in range(attempts):
+            headers = {"Authorization": f"Bearer {self.token_provider()}", "Content-Type": "application/octet-stream"}
+            try:
+                resp = requests.put(url, headers=headers, data=chunk, timeout=300)
+            except requests.RequestException as e:
+                last = f"network: {e}"
+            else:
+                if resp.status_code < 400:
+                    data = resp.json()
+                    return {"part_number": int(data["part_number"]), "etag": str(data["etag"])}
+                last = f"{resp.status_code}: {resp.text[:200]}"
+                if resp.status_code < 500 and resp.status_code != 429:
+                    break  # 권한·형식 오류는 다시 보내도 같다
+            if i + 1 < attempts:
+                time.sleep(self.retry_backoff_seconds)
+        raise PortalError(f"video part upload {last}", exit_code=5)
 
     def post_for_bytes(self, path: str, *, json: Any) -> bytes:
         url = f"{self.base_url}{path}"

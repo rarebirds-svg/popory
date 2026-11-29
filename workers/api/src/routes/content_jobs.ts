@@ -10,12 +10,19 @@ import { loadJwks } from "../db/signing_keys";
 import { deleteContentJob } from "../db/content_delete";
 import { zodDetail } from "../lib/zod_error";
 import { loadPublishSettings, publishTargetFor } from "./content_publish";
+import { z } from "zod";
 
 function ulid(): string {
   return crypto.randomUUID().replace(/-/g, "");
 }
 
 const WORKER_AREA = "content-worker";
+// R2 조각 업로드의 조각 수 상한(R2 규칙).
+const MAX_VIDEO_PARTS = 10000;
+const CompleteVideoBody = z.object({
+  parts: z.array(z.object({ part_number: z.number().int().min(1).max(MAX_VIDEO_PARTS), etag: z.string().min(1).max(200) }))
+    .min(1).max(MAX_VIDEO_PARTS),
+});
 // running 리스: 이 시간 넘게 갱신 안 된 running 잡은 워커 중단/재시작으로 고아가 된 것으로 보고
 // queued 로 회수한다. 단일 워커라 회수 시점엔 렌더 중이 아니지만, 최장 렌더(16장면 ~60분)를
 // 넘는 90분으로 잡아 정상 진행 중인 잡을 오인 회수하지 않게 한다.
@@ -339,6 +346,61 @@ export function mountContentJobs(app: Hono<{ Bindings: Env; Variables: Vars }>) 
     if (!row) return c.text("not found", 404);
     const body = await c.req.arrayBuffer();
     await c.env.R2.put(`content/video/${id}.mp4`, body, { httpMetadata: { contentType: "video/mp4" } });
+    return c.json({ ok: true });
+  });
+
+  // 영상 조각 업로드(R2 multipart). 한 요청 본문은 엣지 한도(100MB)를 넘지 못해 위 PUT 으로는 큰 영상을 올릴 수
+  // 없다 — 그 한도에 맞추느라 롱폼을 1.2Mbps 로 눌러 인코딩해 왔다. 워커가 영상을 같은 크기의 조각으로 나눠
+  // 올리면 한도가 영상 전체가 아니라 조각 하나에만 걸린다. R2 규칙: 마지막을 뺀 조각은 5MiB 이상이고 크기가 같아야 한다.
+  // 끝내지 않은 업로드는 R2 가 7일 뒤 스스로 지운다.
+  app.post("/api/content/jobs/:id/video/multipart", requireService, async (c) => {
+    const svc = c.get("service")!;
+    if (svc.area !== WORKER_AREA) return c.text("forbidden", 403);
+    const id = c.req.param("id");
+    const row = await c.env.DB.prepare("SELECT id FROM content_jobs WHERE id=?").bind(id).first<{ id: string }>();
+    if (!row) return c.text("not found", 404);
+    const up = await c.env.R2.createMultipartUpload(`content/video/${id}.mp4`, { httpMetadata: { contentType: "video/mp4" } });
+    return c.json({ upload_id: up.uploadId });
+  });
+
+  app.put("/api/content/jobs/:id/video/multipart/:uploadId/:part", requireService, async (c) => {
+    const svc = c.get("service")!;
+    if (svc.area !== WORKER_AREA) return c.text("forbidden", 403);
+    const part = Number(c.req.param("part"));
+    if (!Number.isInteger(part) || part < 1 || part > MAX_VIDEO_PARTS) return c.text("bad request: part", 400);
+    const body = c.req.raw.body;
+    if (!body) return c.text("bad request: body", 400);
+    const up = c.env.R2.resumeMultipartUpload(`content/video/${c.req.param("id")}.mp4`, c.req.param("uploadId"));
+    try {
+      // 본문을 메모리에 올리지 않고 그대로 흘려보낸다(조각 하나가 수십 MB 다).
+      const done = await up.uploadPart(part, body);
+      return c.json({ part_number: done.partNumber, etag: done.etag });
+    } catch (e) {
+      // 없는 업로드 ID·이미 끝난 업로드 — 워커가 처음부터 다시 올리도록 구분되는 상태로 알린다.
+      return c.text(`upload part failed: ${String(e).slice(0, 200)}`, 409);
+    }
+  });
+
+  app.post("/api/content/jobs/:id/video/multipart/:uploadId/complete", requireService, async (c) => {
+    const svc = c.get("service")!;
+    if (svc.area !== WORKER_AREA) return c.text("forbidden", 403);
+    const parsed = CompleteVideoBody.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.text("bad request: parts", 400);
+    const up = c.env.R2.resumeMultipartUpload(`content/video/${c.req.param("id")}.mp4`, c.req.param("uploadId"));
+    try {
+      const obj = await up.complete(parsed.data.parts.map((p) => ({ partNumber: p.part_number, etag: p.etag })));
+      return c.json({ ok: true, size: obj.size });
+    } catch (e) {
+      return c.text(`complete failed: ${String(e).slice(0, 200)}`, 409);
+    }
+  });
+
+  app.delete("/api/content/jobs/:id/video/multipart/:uploadId", requireService, async (c) => {
+    const svc = c.get("service")!;
+    if (svc.area !== WORKER_AREA) return c.text("forbidden", 403);
+    const up = c.env.R2.resumeMultipartUpload(`content/video/${c.req.param("id")}.mp4`, c.req.param("uploadId"));
+    // 이미 없으면 그대로 성공 — 정리 요청은 여러 번 와도 된다.
+    await up.abort().catch(() => undefined);
     return c.json({ ok: true });
   });
 
