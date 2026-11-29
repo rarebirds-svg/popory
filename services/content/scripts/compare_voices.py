@@ -14,6 +14,15 @@
 #   .venv/bin/python scripts/compare_voices.py --voices male,charon,aoede
 #   .venv/bin/pip install mlx-audio && .venv/bin/python scripts/compare_voices.py   # Qwen 자동 포함
 #
+# 방식 비교(2026-11) — 화자가 아니라 **만드는 방식**을 견준다. 세 장면짜리 원고를 실제 영상과 같은 코드로 만든다.
+#   .venv/bin/python scripts/compare_voices.py --methods
+#       ① 지금 영상에 나가는 방식  ② 요청 형식만 권장 방식  ③ 자연 호흡  ④ 자연 호흡+최소 쉼  ⑤ 연출 문구 없음
+#       ⑥ 장면 보정 끔  ⑦ 2인 대담형 — 후보마다 '장면 사이 음높이 폭'(챕터마다 목소리가 달라지는 정도)을 같이 적는다.
+#   .venv/bin/python scripts/compare_voices.py --design-voice            # 설계 음성을 만들고(저장) 미리듣기를 남긴다
+#   .venv/bin/python scripts/compare_voices.py --methods --design-id voice_xxx   # 그 설계 음성을 후보에 넣는다
+#   .venv/bin/python scripts/compare_voices.py --methods --extra "수퍼톤=~/Downloads/a.mp3"   # 다른 곳에서 만든 파일도 나란히
+#   ELEVENLABS_API_KEY·ELEVENLABS_VOICE_ID 가 있으면 ElevenLabs v4 가 자동으로 들어간다.
+#
 # 출력: ~/Downloads/popory_voice_ab/<timestamp>/ 에 MP3 + index.html(브라우저에서 바로 재생)
 import argparse
 import base64
@@ -32,11 +41,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import requests
 
+from popory_content import gemini_tts, options
 from popory_content.tts import synthesize, spoken_text, _prep_text, _to_ssml
 # 실제 영상 조립과 똑같은 조건으로 듣기 위해 video.py 헬퍼를 그대로 재사용한다.
 from popory_content.video import (
     _split_sentences, _concat_audio_with_gaps, _deepen_voice, _duration,
-    SENTENCE_GAP, VOICE_DEEPEN_SEMITONES, FFMPEG_BIN,
+    _gemini_scene_audio, _scene_narration, _append_silence,
+    SENTENCE_GAP, CHAPTER_GAP, XFADE_TD, VOICE_DEEPEN_SEMITONES, FFMPEG_BIN,
 )
 
 VOICES_URL = "https://texttospeech.googleapis.com/v1/voices"
@@ -373,6 +384,337 @@ def synth_qwen(runner: QwenRunner, text: str, label: str, spec: tuple[str, str |
             "seconds": _duration(out), "mode": "원고 한 번에", "cost": "$0 (로컬)"}
 
 
+# ---------------------------------------------------------------------------------------------------
+# 방식 비교 — 같은 화자로 '만드는 방식'만 바꿔 듣는다. 실제 영상과 같은 함수(_gemini_scene_audio → _scene_narration)를
+# 타므로 여기서 들은 소리가 곧 영상에 나갈 소리다. (화자 비교의 Gemini 후보는 원고를 한 번에 합성한 원본이라, 그걸
+# 문장별로 잘라 고정 무음으로 다시 잇고 장면마다 보정한 실제 영상과 소리가 달랐다.)
+
+# 세 장면 원고 — 장면(챕터)이 바뀔 때 목소리가 달라지는지 들으려면 장면이 여럿이어야 한다. 사실은 확인된 것만.
+SCENES_SAMPLE = [
+    {"caption": "월가의 전설", "narration": SAMPLE},
+    {"caption": "10루타",
+     "narration": "린치는 주식을 고르는 곳이 증권사 보고서가 아니라 쇼핑몰이라고 말했습니다. "
+                  "아내가 써 보고 반한 스타킹 브랜드에서 투자 아이디어를 얻은 일화가 유명하죠. "
+                  "그는 이렇게 열 배 오르는 종목을 10루타라고 불렀는데요. "
+                  "평범한 사람도 10루타를 찾을 수 있다는 게 그의 믿음이었어요."},
+    {"caption": "멈출 때",
+     "narration": "1990년, 린치는 46살에 돌연 은퇴를 선언합니다. "
+                  "정상에서 내려온 이유는 가족이었거든요. "
+                  "돈을 버는 법만큼 멈출 때를 아는 것도 중요하다는 걸 보여 준 셈입니다. "
+                  "여러분이 매일 쓰는 물건 가운데 다음 10루타가 숨어 있을지도 모릅니다."},
+]
+
+# 대담형 원고 — 첫 장면과 같은 내용을 두 사람의 대화로. (화자 이름, 대사)
+DIALOGUE_SAMPLE = [
+    ("진행", "피터 린치라는 이름, 들어 보셨어요?"),
+    ("손님", "월가의 전설이라고는 들었는데, 뭐가 그렇게 대단했던 거예요?"),
+    ("진행", "그가 맡았던 마젤란 펀드가 13년 동안 연평균 29.2%를 벌었거든요."),
+    ("손님", "13년 내내요? 그건 좀 믿기 어려운데요."),
+    ("진행", "1977년 1,800만 달러였던 펀드가 140억 달러까지 불어났으니까요."),
+    ("손님", "비결이 뭐였을까요? 뭔가 복잡한 공식이 있었겠죠."),
+    ("진행", "의외로 단순했어요. 자신이 아는 것에 투자하라, 그게 전부였죠."),
+    ("손님", "아, 그래서 일상의 관찰이 무기였다는 거군요."),
+]
+DIALOGUE_GUEST_VOICE = "Aoede"
+
+# 설계 음성 기본 묘사(--design-voice). 화자 속성(나이·성별·음색·말씨)은 여기서 정하고, 요청의 연출 문구는 비운다.
+DESIGN_NARRATOR = (
+    "A calm, warm Korean man in his forties with a low, mellow voice, speaking standard Seoul Korean "
+    "like an audiobook narrator reading to one listener: sincere, unhurried and natural, not an announcer."
+)
+
+# ElevenLabs — 키와 화자 ID 가 있을 때만 후보에 넣는다. 단가는 2026-11 제3자 자료(계약 전 공식 요금표 확인).
+ELEVEN_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+ELEVEN_PRICE_PER_1K = {"eleven_v4": 0.08, "eleven_v4_turbo": 0.04}
+
+# 방식 후보. key = 별칭, value = (표시명, 설명, 엔진, 인자).
+METHODS: dict[str, tuple[str, str, str, dict]] = {
+    "m-current": ("① 지금 영상에 나가는 방식",
+                  "연출 지시문 + 대본 · 문장별로 잘라 고정 무음으로 다시 잇기 · 장면 보정",
+                  "pipeline", {"fmt": "notes", "natural": False}),
+    "m-format": ("② 요청 형식만 권장 방식으로",
+                 "대본만 + 짧은 연출 한 줄(Gemini 3.8 권장) · 나머지는 ①과 같음",
+                 "pipeline", {"fmt": "structured", "natural": False}),
+    "m-natural": ("③ 자연 호흡",
+                  "권장 요청 형식 · 자르지 않고 모델 호흡 그대로 · 장면 보정",
+                  "pipeline", {"fmt": "structured", "natural": True}),
+    "m-natural-floor": ("④ 자연 호흡 + 문장 사이 최소 0.5초",
+                        "③에서 너무 짧은 숨만 0.5초로 늘림",
+                        "pipeline", {"fmt": "structured", "natural": True, "min_pause": 0.5}),
+    "m-natural-plain": ("⑤ 자연 호흡 + 연출 문구 없음",
+                        "③에서 연출 한 줄도 뺌(화자 기본 낭독)",
+                        "pipeline", {"fmt": "structured", "natural": True, "turn_style": ""}),
+    "m-natural-raw": ("⑥ 자연 호흡 + 장면 보정 끔",
+                      "③에서 장면별 음높이·밝기 보정을 끔 — 모델이 낸 소리 그대로",
+                      "pipeline", {"fmt": "structured", "natural": True, "match": False}),
+    "m-dialogue": ("⑦ 2인 대담형",
+                   "첫 장면 내용을 진행자·손님 대화로(한 번에 합성)",
+                   "dialogue", {}),
+    "m-eleven": ("ElevenLabs v4", "외부 엔진 — 세 장면을 한 번에 합성", "eleven", {"model": "eleven_v4"}),
+    "m-eleven-turbo": ("ElevenLabs v4 Turbo", "외부 엔진(절반 단가) — 세 장면을 한 번에 합성",
+                       "eleven", {"model": "eleven_v4_turbo"}),
+}
+METHOD_PICKS = ["m-current", "m-format", "m-natural", "m-natural-floor", "m-natural-plain", "m-natural-raw",
+                "m-dialogue"]
+ELEVEN_PICKS = ["m-eleven", "m-eleven-turbo"]
+
+
+def _to_mp3(src: Path, out: Path) -> Path:
+    subprocess.run([FFMPEG_BIN, "-y", "-loglevel", "error", "-i", str(src), "-b:a", "128k", str(out)], check=True)
+    return out
+
+
+def _join_mp3(parts: list[Path], out: Path) -> Path:
+    """장면 오디오를 순서대로 이어 MP3 하나로."""
+    cmd = [FFMPEG_BIN, "-y", "-loglevel", "error"]
+    for part in parts:
+        cmd += ["-i", str(part)]
+    graph = "".join(f"[{i}:a]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=0:a=1[a]"
+    subprocess.run([*cmd, "-filter_complex", graph, "-map", "[a]", "-b:a", "128k", str(out)], check=True)
+    return out
+
+
+def _spread_semitones(f0s: list[float]) -> "float | None":
+    import math
+    f0s = [f for f in f0s if f and f > 0]
+    return round(12 * math.log2(max(f0s) / min(f0s)), 2) if len(f0s) > 1 else None
+
+
+def _measure_spread(scene_audio: list, scenes: list[dict]) -> "float | None":
+    """장면 오디오 파일에서 장면 사이 음높이 폭(반음)을 직접 잰다 — 장면 보정을 끈 후보용."""
+    f0s = []
+    for pre, sc in zip(scene_audio, scenes):
+        paths = [pre["whole"]] if pre and "whole" in pre else (pre or {}).get("segments", [])
+        pcm = b""
+        for path in paths:
+            with wave.open(str(path)) as w:
+                pcm += w.readframes(w.getnframes())
+        prof = gemini_tts.voice_profile(pcm, 24000, len(spoken_text(sc["narration"]))) if pcm else None
+        if prof and prof["speech_s"] >= gemini_tts.SCENE_MIN_SPEECH_S:
+            f0s.append(prof["f0"])
+    return _spread_semitones(f0s)
+
+
+def synth_pipeline(scenes: list[dict], label: str, note: str, voice: str, spec: dict,
+                   out_dir: Path, index: int) -> dict:
+    """실제 영상과 같은 경로로 내레이션 트랙을 만든다(장면 사이는 영상에서 들리는 만큼의 정적)."""
+    work = out_dir / f"_work_{index}"
+    work.mkdir(parents=True, exist_ok=True)
+    stats: dict = {}
+    request = {"fmt": spec["fmt"]}
+    if "turn_style" in spec:
+        request["turn_style"] = spec["turn_style"]
+    try:
+        scene_audio = _gemini_scene_audio(scenes, voice, work, stats, natural=spec["natural"],
+                                          min_pause=spec.get("min_pause", 0.0), match=spec.get("match"),
+                                          request=request)
+        if scene_audio is None:
+            raise SynthError(str(stats.get("engine_fallback") or "합성 실패"))
+        parts: list[Path] = []
+        for i, sc in enumerate(scenes):
+            nar = _scene_narration(i, str(sc["narration"]), scene_audio[i], voice, work, stats)
+            audio = nar.audio
+            if i < len(scenes) - 1:
+                # 영상에서는 장면 뒤 무음(CHAPTER_GAP)의 끝을 장면 전환 크로스페이드(XFADE_TD)가 먹는다.
+                padded = work / f"{i}_chapter.wav"
+                _append_silence(audio, CHAPTER_GAP - XFADE_TD, padded)
+                audio = padded
+            parts.append(audio)
+        out = _join_mp3(parts, out_dir / f"{index:02d}_pipeline.mp3")
+        match = stats.get("scene_match") or {}
+        before = match.get("spread_semitones")
+        after = match.get("spread_after_semitones")
+        if not match:
+            before = _measure_spread(scene_audio, scenes)
+        seconds = _duration(out)
+    except gemini_tts.GeminiTTSError as e:
+        raise SynthError(str(e)) from e
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if before is None:
+        drift = "측정 안 됨"
+    elif after is None:
+        drift = f"{before}반음 (보정 안 함)"
+    else:
+        drift = f"보정 전 {before}반음 → 뒤 {after}반음"
+    model = gemini_tts.parse_voice(voice)[0]
+    tier = "lite" if "lite" in model else "flash"
+    reqs = int(stats.get("gemini_requests", 0))
+    extra = f" · 다시 합성한 장면 {stats['rechunked_scenes']}개" if stats.get("rechunked_scenes") else ""
+    return {"label": label, "note": note, "voice": voice, "file": out.name, "seconds": seconds,
+            "drift": drift, "cost": f"약 ${gemini_cost_usd(seconds, tier):.4f} · 요청 {reqs}회{extra}"}
+
+
+def synth_dialogue(label: str, note: str, voice: str, out_dir: Path, index: int) -> dict:
+    model, host = gemini_tts.parse_voice(voice)
+    turns = [(who, spoken_text(line)) for who, line in DIALOGUE_SAMPLE]
+    try:
+        pcm, rate = gemini_tts.synthesize_dialogue(turns, {"진행": host, "손님": DIALOGUE_GUEST_VOICE}, model)
+    except gemini_tts.GeminiTTSError as e:
+        raise SynthError(str(e)) from e
+    wav = out_dir / f"_dialogue_{index}.wav"
+    gemini_tts.write_wav(pcm, rate, wav)
+    try:
+        out = _to_mp3(wav, out_dir / f"{index:02d}_dialogue.mp3")
+    finally:
+        wav.unlink(missing_ok=True)
+    seconds = _duration(out)
+    tier = "lite" if "lite" in model else "flash"
+    return {"label": label, "note": note, "voice": f"{model} / {host} + {DIALOGUE_GUEST_VOICE}", "file": out.name,
+            "seconds": seconds, "drift": "해당 없음", "cost": f"약 ${gemini_cost_usd(seconds, tier):.4f} · 요청 1회"}
+
+
+def synth_eleven(scenes: list[dict], label: str, note: str, spec: dict, out_dir: Path, index: int) -> dict:
+    key, voice_id = os.environ.get("ELEVENLABS_API_KEY"), os.environ.get("ELEVENLABS_VOICE_ID")
+    if not key or not voice_id:
+        raise SynthError("ELEVENLABS_API_KEY·ELEVENLABS_VOICE_ID 미설정")
+    text = "\n\n".join(spoken_text(str(sc["narration"])) for sc in scenes)
+    try:
+        resp = requests.post(ELEVEN_URL.format(voice_id=voice_id), params={"output_format": "mp3_44100_128"},
+                             headers={"xi-api-key": key}, json={"text": text, "model_id": spec["model"]}, timeout=300)
+    except requests.RequestException as e:
+        raise SynthError(f"{spec['model']}: 요청 실패 — {e}") from e
+    if resp.status_code != 200:
+        raise SynthError(f"{spec['model']} → {resp.status_code} {resp.text[:300]}")
+    out = out_dir / f"{index:02d}_{spec['model']}.mp3"
+    out.write_bytes(resp.content)
+    cost = len(text) / 1000 * ELEVEN_PRICE_PER_1K.get(spec["model"], 0.08)
+    return {"label": label, "note": note, "voice": f"{spec['model']} / {voice_id}", "file": out.name,
+            "seconds": _duration(out), "drift": "잴 수 없음(장면 구분 없음)", "cost": f"약 ${cost:.4f} · {len(text):,}자"}
+
+
+def add_extra(spec: str, out_dir: Path, index: int) -> dict:
+    """다른 곳(웹 콘솔 등)에서 만든 오디오를 비교 페이지에 끼운다. spec 은 '이름=경로'."""
+    name, _, raw = spec.partition("=")
+    src = Path(raw.strip()).expanduser()
+    if not name.strip() or not src.is_file():
+        raise SynthError(f"--extra '{spec}': '이름=파일경로' 형식이어야 하고 파일이 있어야 합니다")
+    out = out_dir / f"{index:02d}_extra{src.suffix.lower() or '.mp3'}"
+    shutil.copy(src, out)
+    return {"label": name.strip(), "note": "다른 곳에서 만든 파일", "voice": src.name, "file": out.name,
+            "seconds": _duration(out), "drift": "잴 수 없음", "cost": "—"}
+
+
+def design_voice_cmd(description: str, name: str, model: str) -> str:
+    """설계 음성을 만들어 저장하고 미리듣기를 남긴다. 만든 ID 를 돌려준다."""
+    try:
+        voice_id, sample = gemini_tts.design_voice(description, name, model=model)
+    except gemini_tts.GeminiTTSError as e:
+        print(f"error: 설계 음성을 만들지 못했습니다 — {e}", file=sys.stderr)
+        sys.exit(1)
+    out_dir = Path.home() / "Downloads" / "popory_voice_ab"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"설계 음성 ID: {voice_id}")
+    if sample:
+        preview = out_dir / f"{voice_id}_preview.wav"
+        gemini_tts.write_wav(sample[0], sample[1], preview)
+        print(f"미리듣기: open {preview}")
+    print(f"방식 비교에 넣기: .venv/bin/python scripts/compare_voices.py --methods --design-id {voice_id}")
+    print(f"영상에 쓰기: secrets/env.sh 에 export POPORY_TTS_MALE_VOICE={model}/{voice_id} 를 넣고 워커 재시작")
+    return voice_id
+
+
+def build_methods_index(scenes: list[dict], voice: str, rows: list[dict], failures: list[dict],
+                        out_dir: Path) -> None:
+    esc = html.escape
+    cells = "".join(
+        f"<tr><td class=who><b>{esc(r['label'])}</b><br><small>{esc(r['note'])}</small></td>"
+        f"<td class=who><code>{esc(r['voice'])}</code></td><td class=who>{r['seconds']:.1f}초</td>"
+        f"<td class=who>{esc(r['drift'])}</td><td class=who>{esc(r['cost'])}</td>"
+        f"<td><span class=tag></span><audio controls preload=none src='{esc(r['file'])}'></audio></td></tr>"
+        for r in rows
+    )
+    fail_html = ""
+    if failures:
+        fail_rows = "".join(f"<tr><td>{esc(f['label'])}</td><td><code>{esc(f['reason'])}</code></td></tr>"
+                            for f in failures)
+        fail_html = ("<h2>만들지 못한 후보</h2><p>터미널에도 같은 이유가 출력된다. 이유를 고친 뒤 다시 실행하면 표에 들어간다.</p>"
+                     f"<table><tr><th>후보</th><th>이유</th></tr>{fail_rows}</table>")
+    script_html = "".join(f"<p><b>{esc(sc['caption'])}</b> — {esc(sc['narration'])}</p>" for sc in scenes)
+    dialogue_html = "".join(f"<p><b>{esc(who)}</b> — {esc(line)}</p>" for who, line in DIALOGUE_SAMPLE)
+    page = (
+        "<meta charset='utf-8'><title>포포리 음성 방식 비교</title>"
+        "<style>body{font-family:system-ui;margin:2rem;max-width:72rem}"
+        "table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:.6rem;text-align:left;vertical-align:top}"
+        "td code{white-space:pre-wrap;word-break:break-all}small{color:#555}"
+        "blockquote{background:#f6f6f6;padding:.4rem 1rem;border-left:4px solid #999}"
+        ".tag{display:none;font-weight:700;margin-right:.6rem}"
+        "body.blind .who,body.blind th.who{display:none}body.blind .tag{display:inline}"
+        "button{font-size:1rem;padding:.4rem .9rem;margin:.6rem 0}</style>"
+        "<h1>포포리 음성 방식 비교</h1>"
+        f"<p>화자: <code>{esc(voice)}</code>. 실제 영상과 같은 코드로 만든 내레이션이다 — 여기서 들리는 소리가 영상에 나간다.</p>"
+        "<p><b>장면 사이 음높이 폭</b>은 장면(챕터)마다 목소리 높이가 얼마나 달랐는지다. 1반음 안쪽이면 거의 못 느끼고, "
+        "2반음을 넘으면 '챕터마다 목소리가 바뀐다'고 느끼기 쉽다. '보정 전'이 작을수록 모델이 처음부터 고르게 읽은 것이다.</p>"
+        "<button id=blind>이름 가리고 섞어 듣기</button>"
+        "<table id=t><tr><th class=who>방식</th><th class=who>음성</th><th class=who>길이</th>"
+        "<th class=who>장면 사이 음높이 폭</th><th class=who>비용</th><th>재생</th></tr>"
+        f"{cells}</table>"
+        f"{fail_html}"
+        f"<h2>원고(세 장면)</h2><blockquote>{script_html}</blockquote>"
+        f"<h2>대담형 원고</h2><blockquote>{dialogue_html}</blockquote>"
+        "<p>마음에 드는 방식을 영상에 쓰려면 맥미니 <code>secrets/env.sh</code> 에 넣고 워커를 재시작한다 — "
+        "요청 형식 <code>POPORY_GEMINI_TTS_FORMAT=structured</code>, 자연 호흡 <code>POPORY_TTS_NATURAL=1</code>, "
+        "최소 쉼 <code>POPORY_TTS_NATURAL_MIN_PAUSE=0.5</code>, 연출 문구 없음 <code>POPORY_GEMINI_TTS_TURN_STYLE=</code>, "
+        "장면 보정 끔 <code>POPORY_GEMINI_TTS_MATCH=0</code>, 설계 음성 <code>POPORY_TTS_MALE_VOICE=모델/voice_…</code>.</p>"
+        "<script>document.getElementById('blind').onclick=function(){"
+        "var b=document.body,t=document.getElementById('t'),rows=[].slice.call(t.rows,1);"
+        "if(b.classList.toggle('blind')){rows.sort(function(){return Math.random()-.5});"
+        "rows.forEach(function(r,i){r.querySelector('.tag').textContent=String.fromCharCode(65+i);t.tBodies[0].appendChild(r)});"
+        "this.textContent='이름 보기'}else{this.textContent='이름 가리고 섞어 듣기'}};</script>"
+    )
+    (out_dir / "index.html").write_text(page, encoding="utf-8")
+
+
+def run_methods(args: argparse.Namespace) -> None:
+    voice = (args.voice or options.VOICE["male"]).strip()
+    if not gemini_tts.is_gemini_voice(voice):
+        print(f"error: --voice 는 'gemini-…/화자' 형식이어야 합니다(받은 값: {voice})", file=sys.stderr)
+        sys.exit(2)
+    picks = [p.strip() for p in args.only.split(",") if p.strip()] if args.only else list(METHOD_PICKS)
+    if not args.only and os.environ.get("ELEVENLABS_API_KEY") and os.environ.get("ELEVENLABS_VOICE_ID"):
+        picks += ELEVEN_PICKS
+    unknown = [p for p in picks if p not in METHODS]
+    if unknown:
+        print(f"error: 모르는 별칭 {unknown} — 가능: {', '.join(METHODS)}", file=sys.stderr)
+        sys.exit(2)
+    jobs: list[tuple[str, str, str, dict, str]] = [(*METHODS[p], voice) for p in picks]
+    if args.design_id:
+        model = gemini_tts.parse_voice(voice)[0]
+        jobs.append(("⑧ 자연 호흡 + 설계 음성", "매 요청이 같은 음성 기준을 따른다 · 연출 문구 없음", "pipeline",
+                     {"fmt": "structured", "natural": True, "turn_style": ""}, f"{model}/{args.design_id}"))
+    out_dir = Path.home() / "Downloads" / "popory_voice_ab" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"포포리 음성 방식 비교 — 화자 {voice} / 후보 {len(jobs) + len(args.extra or [])}개")
+    rows: list[dict] = []
+    failures: list[dict] = []
+    for i, (label, note, engine, spec, v) in enumerate(jobs, start=1):
+        print(f"[{i}/{len(jobs)}] {label}")
+        try:
+            if engine == "pipeline":
+                row = synth_pipeline(SCENES_SAMPLE, label, note, v, spec, out_dir, i)
+            elif engine == "dialogue":
+                row = synth_dialogue(label, note, v, out_dir, i)
+            else:
+                row = synth_eleven(SCENES_SAMPLE, label, note, spec, out_dir, i)
+        except SynthError as e:
+            failures.append({"label": label, "reason": str(e)})
+            print(f"    ✗ 실패: {e}", file=sys.stderr)
+            continue
+        rows.append(row)
+        print(f"    → {row['file']} ({row['seconds']:.1f}초, 음높이 폭 {row['drift']}, {row['cost']})")
+    for k, spec in enumerate(args.extra or [], start=len(jobs) + 1):
+        try:
+            rows.append(add_extra(spec, out_dir, k))
+        except SynthError as e:
+            failures.append({"label": spec, "reason": str(e)})
+            print(f"    ✗ {e}", file=sys.stderr)
+    build_methods_index(SCENES_SAMPLE, voice, rows, failures, out_dir)
+    print(f"\n성공 {len(rows)}개 · 실패 {len(failures)}개")
+    print(f"결과: open {out_dir}/index.html")
+    if not rows:
+        sys.exit(1)
+
+
 def build_index(text: str, style: str, rows: list[dict], failures: list[dict], notes: list[str],
                 engines: list[str], out_dir: Path) -> None:
     esc = html.escape
@@ -445,10 +787,29 @@ def main() -> None:
     ap.add_argument("--no-qwen", action="store_true", help="mlx-audio 가 설치돼 있어도 Qwen 후보를 뺀다")
     ap.add_argument("--text", help="샘플 원고 직접 지정")
     ap.add_argument("--style", help="Gemini 낭독 연출 지시(영어 권장)")
+    ap.add_argument("--methods", action="store_true",
+                    help="화자가 아니라 만드는 방식을 비교한다(현행·권장 요청 형식·자연 호흡·대담형)")
+    ap.add_argument("--only", help=f"--methods 에서 만들 후보 별칭 쉼표 구분 (기본: {','.join(METHOD_PICKS)})")
+    ap.add_argument("--voice", help="--methods 에 쓸 Gemini 음성 '모델/화자' (기본: 현재 남성 음성)")
+    ap.add_argument("--design-voice", nargs="?", const=DESIGN_NARRATOR, metavar="묘사",
+                    help="설계 음성을 만들어 저장한다(묘사를 생략하면 기본 내레이터). --methods 와 같이 쓰면 후보에 넣는다")
+    ap.add_argument("--design-name", default="포포리 책방 내레이터", help="설계 음성 표시 이름")
+    ap.add_argument("--design-id", help="--methods 에 넣을 기존 설계 음성 ID(voice_…)")
+    ap.add_argument("--extra", action="append", metavar="이름=경로",
+                    help="--methods 에 다른 곳에서 만든 오디오 파일을 나란히 넣는다(여러 번 가능)")
     args = ap.parse_args()
 
     if args.list:
         list_voices()
+        return
+    if args.design_voice:
+        base = (args.voice or options.VOICE["male"]).strip()
+        model = gemini_tts.parse_voice(base)[0] if gemini_tts.is_gemini_voice(base) else "gemini-3.8-flash-tts"
+        args.design_id = design_voice_cmd(args.design_voice, args.design_name, model)
+        if not args.methods:
+            return
+    if args.methods:
+        run_methods(args)
         return
 
     text = args.text or SAMPLE
