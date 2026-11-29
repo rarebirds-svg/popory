@@ -89,8 +89,32 @@ def test_multipart_explains_when_api_is_not_deployed_yet(monkeypatch, tmp_path):
     mp4 = tmp_path / "out.mp4"
     mp4.write_bytes(b"x" * 1024)
     monkeypatch.setattr(pc.requests, "request", lambda *a, **k: _R(status=404, text="Not Found"))
-    with pytest.raises(pc.PortalError, match="API 를 먼저 배포"):
+    with pytest.raises(pc.MultipartUnsupported, match="API 를 먼저 배포"):
         _client().put_video_multipart("job1", mp4)
+
+
+def test_upload_falls_back_to_single_put_when_api_lacks_multipart(monkeypatch, tmp_path):
+    # 워커만 먼저 갱신되고 포털 API 는 아직 옛 버전일 때 — 전에 되던 영상(90~100MB)이 안 되면 안 된다.
+    mp4 = tmp_path / "out.mp4"
+    mp4.write_bytes(b"x" * 100)
+
+    class OldApi(_Recorder):
+        def put_video_multipart(self, job_id, path, *, part_bytes):
+            raise pc.MultipartUnsupported("404", exit_code=4)
+
+    c = OldApi()
+    monkeypatch.setattr(worker, "VIDEO_SINGLE_PUT_MAX_BYTES", 50)
+    worker._upload_video(c, "j1", mp4)
+    assert c.single == [("/api/content/jobs/j1/video", 100, "video/mp4")]
+
+    class Broken(_Recorder):
+        def put_video_multipart(self, job_id, path, *, part_bytes):
+            raise pc.PortalError("video part upload 503", exit_code=5)
+
+    b = Broken()
+    with pytest.raises(pc.PortalError, match="503"):
+        worker._upload_video(b, "j1", mp4)                       # 다른 실패는 삼키지 않는다
+    assert b.single == []
 
 
 class _Recorder:

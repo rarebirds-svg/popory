@@ -14,6 +14,10 @@ class PortalError(Exception):
         self.exit_code = exit_code
 
 
+class MultipartUnsupported(PortalError):
+    """포털 API 가 영상 조각 업로드를 모른다(아직 배포 전). 호출측이 예전 방식(한 번에 올리기)으로 물러설 수 있다."""
+
+
 class PortalClient:
     def __init__(
         self,
@@ -65,8 +69,9 @@ class PortalClient:
         except PortalError as e:
             if "404" in str(e):
                 size_mb = path.stat().st_size / 1024 / 1024
-                raise PortalError(f"조각 업로드를 시작하지 못함(404) — 포털 API 가 아직 조각 업로드를 지원하지 않으면 "
-                                  f"API 를 먼저 배포하거나 영상 품질 상한을 낮출 것(영상 {size_mb:.0f}MB)", exit_code=4) from e
+                raise MultipartUnsupported(
+                    f"조각 업로드를 시작하지 못함(404) — 포털 API 가 아직 조각 업로드를 지원하지 않으면 "
+                    f"API 를 먼저 배포하거나 영상 품질 상한을 낮출 것(영상 {size_mb:.0f}MB)", exit_code=4) from e
             raise
         upload = f"{base}/{quote(str(start['upload_id']), safe='')}"
         parts: list[dict] = []

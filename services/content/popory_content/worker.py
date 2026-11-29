@@ -25,7 +25,7 @@ from popory_content.translate import translate_lines
 from popory_content.youtube_upload import upload, upload_caption, set_thumbnail
 from popory_content.options import parse_options, parse_shorts_options, SCENE_COUNT, SHORT_SCENE_COUNT, VOICE, STYLE
 from popory_content.jwt_signer import KeyMaterial, sign_for_portal
-from popory_content.portal_client import PortalClient, PortalError
+from popory_content.portal_client import MultipartUnsupported, PortalClient, PortalError
 from popory_content.log import append_log
 from popory_content import runtime_info
 from popory_content.usage import cached_claude_usage
@@ -123,10 +123,19 @@ VIDEO_PART_BYTES = max(5, min(90, int(os.environ.get("POPORY_VIDEO_PART_MB", "32
 
 
 def _upload_video(client, job_id: str, mp4: Path) -> None:
-    if mp4.stat().st_size <= VIDEO_SINGLE_PUT_MAX_BYTES:
+    def single() -> None:
         client.put_binary(f"/api/content/jobs/{job_id}/video", data=mp4.read_bytes(), content_type="video/mp4")
+
+    if mp4.stat().st_size <= VIDEO_SINGLE_PUT_MAX_BYTES:
+        single()
         return
-    client.put_video_multipart(job_id, mp4, part_bytes=VIDEO_PART_BYTES)
+    try:
+        client.put_video_multipart(job_id, mp4, part_bytes=VIDEO_PART_BYTES)
+    except MultipartUnsupported:
+        # 포털 API 가 아직 조각 업로드를 모른다(워커만 먼저 갱신된 경우). 예전처럼 한 번에 올려 본다 — 엣지 한도
+        # 안쪽(90~100MB)이면 그대로 올라가고, 넘으면 예전과 같은 413 으로 실패한다. 배포 순서 때문에 전에 되던 영상이
+        # 안 되는 일은 없게 한다.
+        single()
 
 
 def run_once(client) -> bool:
