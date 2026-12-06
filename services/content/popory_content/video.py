@@ -871,6 +871,34 @@ SCENE_SHOTS_MAX = _env_int("POPORY_SCENE_SHOTS", 1, 1, 4)
 SHOT_MIN_SECONDS = _env_float("POPORY_SHOT_MIN_SECONDS", 5.0, 2.0, 30.0)
 # 컷은 다음 문장이 시작되기 조금 전(문장 사이 숨)에 둔다 — 말과 동시에 바뀌는 것보다 자연스럽다.
 SHOT_LEAD_S = 0.15
+# 영상 한 편에서 추가로 그리는 그림 수 상한(첫 장 제외). 장면당 상한(SCENE_SHOTS_MAX)만으로는 16장면 × 3컷이면
+# 추가 32장이라, 롱폼 하나가 Cloudflare 무료 한도(하루 1만 뉴런, 1536×1024 한 장 약 150 뉴런)를 거의 다 쓴다.
+# 24장이면 롱폼(16+24)+쇼츠+썸네일이 하루 7~8천 뉴런 안쪽이다. 모자라면 내레이션이 긴 장면부터 준다(plan_extra_shots).
+VIDEO_EXTRA_SHOTS_MAX = _env_int("POPORY_VIDEO_EXTRA_SHOTS_MAX", 24, 0, 64)
+
+
+def plan_extra_shots(scenes: list[dict[str, Any]], per_scene_max: "int | None" = None,
+                     total_max: "int | None" = None) -> list[int]:
+    """장면마다 추가로 그려도 되는 그림 수. 장면 상한(첫 장 포함 per_scene_max)과 영상 전체 예산(total_max)을
+    함께 지킨다. 예산이 모자라면 내레이션이 긴 장면부터 한 장씩 돌아가며 준다 — 긴 장면일수록 한 장으로 버티기 어렵다.
+    실제로 쓰는 수는 렌더가 장면 길이(_shot_frames)로 다시 줄인다."""
+    per_scene_max = SCENE_SHOTS_MAX if per_scene_max is None else per_scene_max
+    total_max = VIDEO_EXTRA_SHOTS_MAX if total_max is None else total_max
+    want = [max(0, min(len([p for p in (s.get("extra_image_prompts") or []) if p]), per_scene_max - 1))
+            for s in scenes]
+    plan = [0] * len(scenes)
+    budget = max(0, total_max)
+    order = sorted(range(len(scenes)), key=lambda i: -len(str(scenes[i].get("narration", ""))))
+    while budget > 0:
+        gave = False
+        for i in order:
+            if budget > 0 and plan[i] < want[i]:
+                plan[i] += 1
+                budget -= 1
+                gave = True
+        if not gave:
+            break
+    return plan
 
 
 def _shot_frames(sentence_starts: list[float], dur: float, shots: int,
@@ -1181,8 +1209,12 @@ def _scene_narration(i: int, narration: str, pre: "dict[str, Any] | None", voice
 def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
                  image_fetcher: Any = None, voice: str = "ko-KR-Chirp3-HD-Aoede",
                  portrait: bool = False,
-                 tts_stats: "dict[str, Any] | None" = None) -> tuple[Path, int, int, list[Cue]]:
+                 tts_stats: "dict[str, Any] | None" = None,
+                 extra_image_fetcher: Any = None) -> tuple[Path, int, int, list[Cue]]:
     """장면당 클립 1개(배경+헤드라인+장면 내레이션 통째 합성) → xfade 합산 후 loudnorm 마스터 MP4.
+
+    장면 안 추가 컷 그림(extra_image_prompts)은 extra_image_fetcher 로 그린다(없으면 image_fetcher). 워커는 여기에
+    검수를 가볍게 하는 함수를 넘긴다 — 추가 그림은 영상 한 편에 수십 장이라 장마다 claude 검수를 걸면 오래 걸린다.
 
     tts_stats 를 주면 합성한 문장 수(sentences)와 Google TTS 가 실패해 macOS say 로 대체한 문장 수
     (fallback)를 채워 준다. 반환 튜플을 늘리지 않으려고 출력 인자로 받는다(호출부·테스트가 많이 물려 있다).
@@ -1197,6 +1229,10 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
     scene_local_cues: list[list[Cue]] = []
     motion = MOTION_SHORTS if portrait else MOTION_LONGFORM
     shots_max = 1 if portrait else SCENE_SHOTS_MAX
+    extra_fetcher = extra_image_fetcher or image_fetcher
+    # 장면마다 추가 그림을 몇 장까지 그릴지 — 영상 전체 예산(VIDEO_EXTRA_SHOTS_MAX) 안에서 긴 장면부터 나눈다.
+    extra_plan = (plan_extra_shots(scenes, per_scene_max=shots_max) if shots_max > 1 and extra_fetcher
+                  else [0] * len(scenes))
     images_missing = 0
     images_total = 0
     # 줌 무빙 시작점을 job_id로 정해 같은 작업은 항상 같은 결과가 나오게 한다(_pick_bgm과 같은 방식).
@@ -1256,13 +1292,13 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
         starts = [st for st, _ in spans]
         extra_bgs: list[bytes] = []
         extra_ids: list[int] = []   # 각 추가 그림이 몇 번째 추가 프롬프트의 것인지(1부터) — 파일 이름에 쓴다
-        if shots_max > 1 and image_fetcher:
-            extra_prompts = [p for p in (scene.get("extra_image_prompts") or []) if p][: shots_max - 1]
+        if extra_plan[i] > 0:
+            extra_prompts = [p for p in (scene.get("extra_image_prompts") or []) if p][: extra_plan[i]]
             usable = len(_shot_frames(starts, dur, 1 + len(extra_prompts))) - 1
             for idx, extra in enumerate(extra_prompts[:usable], start=1):
                 images_total += 1
                 try:
-                    got = image_fetcher(extra)
+                    got = extra_fetcher(extra)
                 except Exception:  # noqa: BLE001
                     got = None
                 if got is None:
@@ -1718,7 +1754,8 @@ def make_video(*, topic: str, sources: list[dict[str, Any]], style_samples: list
                image_style_kw: str = "photorealistic, cinematic",
                voice: str = "ko-KR-Chirp3-HD-Aoede",
                portrait: bool = False,
-               system_prompt_builder=None, user_msg_builder=None) -> tuple[Path, list[dict[str, Any]], dict[str, Any], int, int, list[Cue]]:
+               system_prompt_builder=None, user_msg_builder=None,
+               extra_image_fetcher: Any = None) -> tuple[Path, list[dict[str, Any]], dict[str, Any], int, int, list[Cue]]:
     scenes, meta = generate_scenes(topic=topic, sources=sources, style_samples=style_samples,
                                    job_id=job_id, scene_count=scene_count, image_style_kw=image_style_kw,
                                    system_prompt_builder=system_prompt_builder, user_msg_builder=user_msg_builder,
@@ -1730,8 +1767,10 @@ def make_video(*, topic: str, sources: list[dict[str, Any]], style_samples: list
     # 나가므로 여기서 한 번 잡으면 전부 같이 고쳐진다. 결과는 meta 에 남겨 포털에서 볼 수 있게 한다.
     meta["script_review"] = review_script(scenes, meta, job_id=job_id)
     tts_stats: dict[str, Any] = {}
+    # 추가 컷 그림 함수는 줬을 때만 넘긴다(안 주면 render_video 가 image_fetcher 를 그대로 쓴다).
+    extra_kw = {"extra_image_fetcher": extra_image_fetcher} if extra_image_fetcher else {}
     mp4, img_missing, img_total, cues = render_video(scenes, job_id=job_id, image_fetcher=image_fetcher, voice=voice,
-                                                     portrait=portrait, tts_stats=tts_stats)
+                                                     portrait=portrait, tts_stats=tts_stats, **extra_kw)
     meta["tts"] = tts_meta(voice, tts_stats)
     # 대본만 두고 음성·자막을 다시 만들 때(재렌더) 배경·카드를 되살릴 수 있게 장면 정보를 남긴다.
     meta["scenes"] = scene_records(scenes)

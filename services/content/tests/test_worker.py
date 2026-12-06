@@ -1018,3 +1018,19 @@ def test_blog_jobs_do_not_check_media_tools(monkeypatch):
     client = FakeClient({"job": {"id": "b1", "topic": "t", "platform": "naver-blog"}, "sources": [], "style_samples": []})
     worker.run_once(client)
     assert "영상 도구를 확인하지 않는다" not in str(client.patched)   # boom 이 불렸다면 그 메시지로 실패했을 것이다
+
+
+def test_safe_image_light_skips_review_only_without_people(monkeypatch):
+    png = _png()
+    generated, reviewed = [], []
+    monkeypatch.setattr(worker, "_generate_image", lambda c, p, *a, **k: generated.append(p) or png)
+    monkeypatch.setattr(worker, "review_image", lambda img, job_id=None: reviewed.append(img) or (True, "ok"))
+    # 사람이 없는 추가 컷: 인물 정책만 붙여 한 번 그리고 검수(claude 호출)는 건너뛴다
+    assert worker._safe_image(None, "an old library at dusk", light=True) == png
+    assert reviewed == [] and len(generated) == 1 and generated[0] != "an old library at dusk"
+    # 사람이 나오는 추가 컷은 검수를 그대로 탄다
+    assert worker._safe_image(None, "a man walking on a beach", light=True) == png
+    assert len(reviewed) == 1
+    # 첫 장(light 아님)은 사람이 없어도 검수한다
+    assert worker._safe_image(None, "an old library at dusk") == png
+    assert len(reviewed) == 2

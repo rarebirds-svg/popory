@@ -74,7 +74,11 @@ def _motion_rows() -> list[dict]:
             "원본에서 커버 크롭에 잘려 나가는 여유 안에서만 움직여 화질 손실이 없다. 코드 상수."),
         row("장면 안 컷 수 · 동영상(롱폼)", f"최대 {video.SCENE_SHOTS_MAX}컷", "최대 1컷", "POPORY_SCENE_SHOTS",
             f"2 이상이면 긴 장면에서 그림을 바꾼다(문장 시작 자리, 컷당 {video.SHOT_MIN_SECONDS:g}초 이상). "
-            "그림 수가 그만큼 늘어난다 — 3이면 하루 약 48장. 쇼츠 제외."),
+            "그림 수가 그만큼 늘어난다 — 영상 한 편의 추가 그림은 아래 예산으로 묶인다. 쇼츠 제외."),
+        row("장면 안 추가 그림 예산 · 영상 한 편", f"최대 {video.VIDEO_EXTRA_SHOTS_MAX}장", "최대 24장",
+            "POPORY_VIDEO_EXTRA_SHOTS_MAX",
+            "Cloudflare 무료 한도(하루 1만 뉴런) 안에 들게 묶는다. 모자라면 내레이션이 긴 장면부터 준다. "
+            "추가 그림은 사람이 없는 프롬프트면 이미지 검수를 건너뛴다."),
         row("화질 상한 · 동영상(롱폼)", f"CRF {video._LONGFORM_CRF} · 최대 {video._LONGFORM_MAXRATE}", "CRF 28 · 최대 1200k",
             "POPORY_VIDEO_CRF",
             "최대 비트레이트는 POPORY_VIDEO_MAXRATE. 큰 영상은 조각으로 나눠 올리므로 CRF 23 · 3000k 까지 올릴 수 있다."),

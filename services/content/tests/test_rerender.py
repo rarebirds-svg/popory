@@ -100,7 +100,8 @@ def rerender_env(monkeypatch, tmp_path):
     mp4.write_bytes(b"MP4")
     captured = {}
 
-    def fake_render(scenes, *, job_id, image_fetcher, voice, portrait, tts_stats):
+    def fake_render(scenes, *, job_id, image_fetcher, voice, portrait, tts_stats, extra_image_fetcher=None):
+        captured["extra_fetcher"] = extra_image_fetcher
         captured.update(scenes=scenes, voice=voice, portrait=portrait,
                         images=[image_fetcher(s["image_prompt"]) for s in scenes])
         tts_stats.update(used_voice=voice, sentences=3)
@@ -200,3 +201,12 @@ def test_extra_shot_prompts_survive_rerender_and_reuse_leftover_files(tmp_path):
     assert rr.scene_records(scenes)[0]["extra_image_prompts"] == ["p1", "p2"]
     # 첫 배경을 못 믿는 상황(장면 수가 달라짐)이면 추가 배경도 다시 쓰지 않는다
     assert rr.build_scenes(script, meta, {}, extras)[0]["extra_image_prompts"] == ["p1", "p2"]
+
+
+def test_run_once_rerender_draws_extra_shots_with_light_review(rerender_env, monkeypatch):
+    _, captured = rerender_env
+    calls = []
+    monkeypatch.setattr(worker, "_safe_image", lambda client, p, *a, **k: calls.append((p, k.get("light", False))) or b"GEN")
+    worker.run_once(_Client(_claim(meta={"scenes": [{"image_prompt": "a"}, {"image_prompt": "b"}]})))
+    assert captured["extra_fetcher"]("extra shot") == b"GEN"
+    assert calls[-1] == ("extra shot", True)               # 추가 컷은 가벼운 검수로 새로 그린다
