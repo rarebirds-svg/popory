@@ -19,6 +19,7 @@ from popory_content.generate import run_claude_cli, model_for
 from popory_content.hook_check import check_hook
 from popory_content.script_review import review_script
 from popory_content.subtitles import scene_offsets, Cue
+from popory_content.youtube_rules import attach_chapters, check_package, normalize_tags
 from popory_content.rerender import scene_records
 from popory_content import sync_check
 from popory_content import gemini_tts
@@ -1248,9 +1249,11 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
         if scene_audio is None:
             voice = FALLBACK_VOICE
     tts_stats["used_voice"] = voice
+    scene_first_clip: list[int] = []   # 장면마다 첫 클립(카드가 있으면 카드)의 번호 — 챕터 시각 계산용
     for i, scene in enumerate(scenes):
         caption = str(scene["caption"]).strip()
         narration = str(scene["narration"]).strip() or " "
+        scene_first_clip.append(len(clips))
         # 카드가 붙은 장면은 그 장면이 시작되기 전에 카드 클립을 끼운다. cue 는 없으므로 빈 목록을
         # 같이 넣어 clip_durations 와 scene_local_cues 의 짝을 유지한다(자막 오프셋이 그 짝으로 계산된다).
         card = scene.get("card")
@@ -1397,6 +1400,9 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
     total = sum(clip_durations) - XFADE_TD * max(0, len(clip_durations) - 1)
     _master_audio(joined, out, _bgm_for(job_id, total, work))
     offsets = scene_offsets(clip_durations, XFADE_TD)
+    # 장면이 화면에 나타나는 시각(카드가 붙은 장면은 카드부터)과 전체 길이 — 설명란 챕터(youtube_rules)가 쓴다.
+    tts_stats["scene_starts"] = [round(offsets[k], 3) for k in scene_first_clip]
+    tts_stats["total_seconds"] = round(total, 3)
     cues: list[Cue] = []
     for off, local in zip(offsets, scene_local_cues):
         for st, en, text in local:
@@ -1766,12 +1772,19 @@ def make_video(*, topic: str, sources: list[dict[str, Any]], style_samples: list
     # 렌더 전에 오탈자·고유명사 검수(치환만, fail-open). TTS·자막·제목·태그가 모두 이 대본에서
     # 나가므로 여기서 한 번 잡으면 전부 같이 고쳐진다. 결과는 meta 에 남겨 포털에서 볼 수 있게 한다.
     meta["script_review"] = review_script(scenes, meta, job_id=job_id)
+    # 태그는 15개까지(중복 제거), 제목·썸네일 문구·검색어 규칙은 어겼는지만 남긴다(youtube_rules, 경고만).
+    if "tags" in meta:
+        meta["tags"] = normalize_tags(meta.get("tags"))
+    meta["package_check"] = check_package(meta, shorts=portrait)
     tts_stats: dict[str, Any] = {}
     # 추가 컷 그림 함수는 줬을 때만 넘긴다(안 주면 render_video 가 image_fetcher 를 그대로 쓴다).
     extra_kw = {"extra_image_fetcher": extra_image_fetcher} if extra_image_fetcher else {}
     mp4, img_missing, img_total, cues = render_video(scenes, job_id=job_id, image_fetcher=image_fetcher, voice=voice,
                                                      portrait=portrait, tts_stats=tts_stats, **extra_kw)
     meta["tts"] = tts_meta(voice, tts_stats)
+    if not portrait:
+        # 롱폼만 설명란에 챕터를 넣는다(쇼츠는 챕터가 표시되지 않는다).
+        meta = attach_chapters(meta, scenes, tts_stats)
     # 대본만 두고 음성·자막을 다시 만들 때(재렌더) 배경·카드를 되살릴 수 있게 장면 정보를 남긴다.
     meta["scenes"] = scene_records(scenes)
     return mp4, scenes, meta, img_missing, img_total, cues

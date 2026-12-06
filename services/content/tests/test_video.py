@@ -895,7 +895,9 @@ def test_render_video_counts_say_fallback_sentences(monkeypatch, tmp_path):
     scenes = [{"caption": "a", "narration": "정상 문장. X 실패 문장."},
               {"caption": "b", "narration": "또 정상 문장."}]
     video.render_video(scenes, job_id="fbtest", tts_stats=stats)
+    timing = {k: stats.pop(k) for k in ("scene_starts", "total_seconds")}  # 챕터용 장면 시각(youtube_rules)
     assert stats == {"sentences": 3, "fallback": 1, "used_voice": "ko-KR-Chirp3-HD-Aoede"}
+    assert timing["scene_starts"][0] == 0.0 and len(timing["scene_starts"]) == 2
 
 
 def test_render_video_tts_stats_is_optional(monkeypatch, tmp_path):
