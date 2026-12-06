@@ -65,3 +65,14 @@ def test_voice_map_uses_chirp3hd():
     assert VOICE["female-calm"] == "ko-KR-Chirp3-HD-Aoede"
     assert VOICE["female-bright"] == "ko-KR-Chirp3-HD-Leda"
     assert VOICE["male"] == "gemini-3.8-flash-tts/Iapetus"   # 2026-10-05 사용자가 비교 후 선택
+
+
+def test_male_voice_override_accepts_only_gemini_model_slash_speaker():
+    from popory_content.options import DEFAULT_MALE_VOICE, resolve_male_voice
+    assert resolve_male_voice(None) == DEFAULT_MALE_VOICE and resolve_male_voice("  ") == DEFAULT_MALE_VOICE
+    # 설계 음성 ID 를 코드 수정 없이 넣는다
+    assert resolve_male_voice("gemini-3.8-flash-tts/voice_abc123") == "gemini-3.8-flash-tts/voice_abc123"
+    assert resolve_male_voice(" gemini-3.8-flash-lite-tts/Orus ") == "gemini-3.8-flash-lite-tts/Orus"
+    # 형식이 틀리면 기본값 — 오타 하나로 영상이 엉뚱한 엔진으로 가지 않게
+    for bad in ("voice_abc123", "Iapetus", "gemini-3.8-flash-tts/", "ko-KR-Neural2-C", "gemini-3.8-flash-tts/a/b"):
+        assert resolve_male_voice(bad) == DEFAULT_MALE_VOICE

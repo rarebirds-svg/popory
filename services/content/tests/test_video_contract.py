@@ -83,3 +83,30 @@ def test_card_normalized_and_malformed_dropped():
     for bad in ({"type": "keypoints", "items": "복리"}, {"type": "quote"}, {"type": "table"}, "quote", {"type": "keypoints", "items": ["하나"]}):
         scenes, _ = parse_video(_two_scenes(card=bad))
         assert "card" not in scenes[1]
+
+
+def test_stat_card_needs_a_number_and_fits_the_screen():
+    """숫자 카드 — value 에 숫자가 있어야 하고(문장을 넣으면 버린다) 너무 길면 버린다. label 은 잘라 맞춘다."""
+    scenes, _ = parse_video(_two_scenes(card={"type": "stat", "value": " 800만 달러 ", "label": "청소부가 남기고 간 유산"}))
+    assert scenes[1]["card"] == {"type": "stat", "value": "800만 달러", "label": "청소부가 남기고 간 유산"}
+    scenes, _ = parse_video(_two_scenes(card={"type": "stat", "value": "61%"}))
+    assert scenes[1]["card"] == {"type": "stat", "value": "61%", "label": ""}
+    for bad in ({"type": "stat", "value": "부는 보이지 않는다"}, {"type": "stat", "value": ""},
+                {"type": "stat", "value": "1,234,567,890,123원 이상"}):
+        scenes, _ = parse_video(_two_scenes(card=bad))
+        assert "card" not in scenes[1]
+    scenes, _ = parse_video(_two_scenes(card={"type": "stat", "value": "3배", "label": "가" * 50}))
+    assert len(scenes[1]["card"]["label"]) == 30
+
+
+def test_extra_image_prompts_are_cleaned_or_dropped():
+    from popory_content.video_contract import normalize_extra_prompts, parse_video, EXTRA_PROMPTS_MAX
+    assert normalize_extra_prompts([" a desk ", "", 3, "a window", "x", "y"]) == ["a desk", "a window", "x"]
+    assert len(normalize_extra_prompts(["a"] * 9)) == EXTRA_PROMPTS_MAX
+    assert normalize_extra_prompts("a desk") == [] and normalize_extra_prompts(None) == []
+    text = ('<scenes_json>[{"caption":"c","narration":"n","image_prompt":"p","extra_image_prompts":["p2"," "]},'
+            '{"caption":"d","narration":"m","image_prompt":"q","extra_image_prompts":"oops"}]</scenes_json>'
+            '<video_meta>{"title":"t","description":"d"}</video_meta>')
+    scenes, _ = parse_video(text)
+    assert scenes[0]["extra_image_prompts"] == ["p2"]
+    assert "extra_image_prompts" not in scenes[1]                       # 모양이 틀리면 버린다(대본이 아니라 장식)

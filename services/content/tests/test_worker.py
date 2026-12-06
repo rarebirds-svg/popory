@@ -440,6 +440,10 @@ class _Mp4:
     def read_bytes(self):
         return b""
 
+    def stat(self):                      # 워커는 올리기 전에 파일 크기를 본다(크면 조각 업로드)
+        import os
+        return os.stat_result((0,) * 10)
+
 
 def test_youtube_most_images_failed_reports_failed(monkeypatch):
     monkeypatch.setattr(worker, "make_video",

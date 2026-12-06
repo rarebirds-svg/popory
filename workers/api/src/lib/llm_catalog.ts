@@ -35,8 +35,10 @@ export const FEATURES: {
   key: FeatureKey; service: ServiceKey; label: string; description: string; defaultModel?: string;
 }[] = [
   { key: "blog", service: "content", label: "블로그 본문", description: "네이버 블로그 HTML 생성" },
-  { key: "video_script", service: "content", label: "유튜브 롱폼 대본", description: "장면·내레이션·이미지 프롬프트" },
-  { key: "shorts_script", service: "content", label: "쇼츠 대본", description: "세로 영상 장면 구성" },
+  // 대본은 하루 한두 번 부르고 영상 품질을 가장 크게 좌우한다 — 2026-11 품질 점검에서 기본값을 Opus 로 올렸다.
+  // 사용량이 부담이면 어드민에서 Sonnet 으로 내리면 된다(이 두 기능만 따로 저장된다).
+  { key: "video_script", service: "content", label: "유튜브 롱폼 대본", defaultModel: "claude-opus-5-5", description: "이야기 설계·장면·내레이션·이미지 프롬프트" },
+  { key: "shorts_script", service: "content", label: "쇼츠 대본", defaultModel: "claude-opus-5-5", description: "세로 영상 장면 구성" },
   { key: "carousel", service: "content", label: "인스타 캐러셀", description: "슬라이드 카피·이미지 프롬프트" },
   { key: "youtube_post", service: "content", label: "유튜브 커뮤니티 글", description: "채널 커뮤니티 포스트" },
   { key: "reply", service: "content", label: "댓글 답글 초안", description: "시청자 댓글 답글" },
@@ -63,17 +65,25 @@ export function defaultModelOf(feature: string): string {
 // id 는 공급자에 그대로 넘어간다 — claude 는 claude CLI 의 --model, gemini 는 API 경로의 모델명.
 // 그래서 오탈자 하나가 그날 잡을 죽인다. 새 모델을 넣을 때 공급자 문서의 정확한 id 를 확인한다.
 export const MODELS: { id: string; label: string; note: string; provider: Provider }[] = [
-  { id: "claude-opus-5-5", label: "Opus 5.5", note: "Opus 최신. 가장 강한 추론 — 호출당 비용·시간이 가장 크다", provider: "claude" },
-  { id: "claude-opus-5", label: "Opus 5", note: "Opus 직전 세대. 추론 강함", provider: "claude" },
-  { id: "claude-opus-4-8", label: "Opus 4.8", note: "Opus 계열 직전 세대", provider: "claude" },
-  { id: "claude-opus-4-7", label: "Opus 4.7", note: "Opus 계열", provider: "claude" },
-  { id: "claude-opus-4-6", label: "Opus 4.6", note: "Opus 계열 구세대", provider: "claude" },
-  { id: "claude-sonnet-5", label: "Sonnet 5", note: "현재 기본값. Sonnet 최신", provider: "claude" },
-  { id: "claude-sonnet-4-6", label: "Sonnet 4.6", note: "직전 기본값. 품질·속도 균형", provider: "claude" },
-  { id: "claude-haiku-4-5", label: "Haiku 4.5", note: "가장 빠르고 가볍다. 이진 판정(검수)에 적합", provider: "claude" },
-  // Gemini 는 구독(Claude Max)이 아니라 GEMINI_API_KEY 로 과금된다. 웹 검색은 Google Search grounding.
+  // 2026-11 기준 Claude 현행 모델. 계열마다 최신을 위에 둔다. 구세대도 아직 서비스되므로 남긴다 —
+  // 지운 id 로 저장된 기능은 화면에서 "직접 입력"으로 보일 뿐 동작은 그대로다.
+  // claude CLI(--model)로 부르므로 맥미니의 claude 가 이 id 를 알 만큼 새 버전이어야 한다.
+  { id: "claude-fable-5-2", label: "Fable 5.2", note: "가장 강한 모델. Opus 5.5 보다 비싸고 한 번 호출이 길다 — 사용량을 가장 많이 쓴다", provider: "claude" },
+  { id: "claude-fable-5-1", label: "Fable 5.1", note: "Fable 직전 세대", provider: "claude" },
+  { id: "claude-opus-5-5", label: "Opus 5.5", note: "Opus 최신. 강한 추론 — 호출당 비용·시간이 크다. 롱폼·쇼츠 대본 기본값", provider: "claude" },
+  { id: "claude-opus-5", label: "Opus 5", note: "Opus 직전 세대", provider: "claude" },
+  { id: "claude-opus-4-8", label: "Opus 4.8", note: "Opus 4 계열 마지막", provider: "claude" },
+  { id: "claude-opus-4-7", label: "Opus 4.7", note: "Opus 4 계열 구세대", provider: "claude" },
+  { id: "claude-opus-4-6", label: "Opus 4.6", note: "Opus 4 계열 구세대", provider: "claude" },
+  { id: "claude-sonnet-5-5", label: "Sonnet 5.5", note: "Sonnet 최신. 품질·속도 균형", provider: "claude" },
+  { id: "claude-sonnet-5", label: "Sonnet 5", note: "전역 기본값. Sonnet 직전 세대", provider: "claude" },
+  { id: "claude-sonnet-4-6", label: "Sonnet 4.6", note: "Sonnet 구세대. 브리핑 기본값·Gemini 실패 시 대체 모델", provider: "claude" },
+  { id: "claude-haiku-5-5", label: "Haiku 5.5", note: "Haiku 최신. 가장 빠르고 가볍다 — 이진 판정(검수)에 적합", provider: "claude" },
+  { id: "claude-haiku-4-5", label: "Haiku 4.5", note: "Haiku 직전 세대", provider: "claude" },
+  // Gemini 는 구독(Claude Max)이 아니라 GEMINI_API_KEY 로 과금된다(선불 크레딧). 웹 검색은 Google Search grounding.
   { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", note: "Gemini 최신 Flash. 속도·비용 유리 — Gemini 전환 시 먼저 시범할 모델", provider: "gemini" },
-  { id: "gemini-3-pro", label: "Gemini 3 Pro", note: "Gemini Pro 안정판. Flash 품질이 부족할 때", provider: "gemini" },
+  { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", note: "Gemini 최신 Flash-Lite. 가장 싸고 빠르지만 품질은 Flash 보다 낮다", provider: "gemini" },
+  { id: "gemini-3-pro", label: "Gemini 3 Pro", note: "Gemini Pro. Flash 품질이 부족할 때", provider: "gemini" },
 ];
 
 export const MODEL_IDS = new Set(MODELS.map((m) => m.id));

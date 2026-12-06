@@ -1512,3 +1512,334 @@ def test_media_tools_problem_ok_broken_and_missing(monkeypatch):
         raise FileNotFoundError(cmd[0])
     monkeypatch.setattr(video.subprocess, "run", missing)
     assert "ffmpeg 없음" in video.media_tools_problem()
+
+
+def _any_font():
+    """카드 렌더 테스트용 글꼴 — 맥(운영)의 FONT_PATH, 없으면 리눅스 CI 의 CJK 글꼴."""
+    for cand in (FONT_PATH, "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"):
+        if Path(cand).exists():
+            return cand
+    return None
+
+
+@pytest.mark.skipif(_any_font() is None, reason="글꼴 없음")
+def test_stat_card_shrinks_a_long_value_to_fit_the_frame(monkeypatch, tmp_path):
+    """숫자 카드의 value 는 화면 폭의 80% 를 넘지 않게 글자 크기를 줄인다 — 세로 화면에서도 잘리지 않아야 한다."""
+    from PIL import Image
+    font = _any_font()
+    monkeypatch.setattr(_video, "FONT_PATH", font)
+    if font != FONT_PATH:
+        monkeypatch.setattr(_video, "FONT_INDEX_BOLD", 0)
+    for portrait, (w, h) in ((False, (1920, 1080)), (True, (1080, 1920))):
+        out = tmp_path / f"stat_{portrait}.png"
+        _video._render_graphic_card_png({"type": "stat", "value": "1,234억 5천만 원", "label": "숫자 설명"}, out,
+                                        portrait=portrait)
+        img = Image.open(out).convert("RGB")
+        assert img.size == (w, h)
+        # 좌우 끝 5% 띠에는 글자(밝은 픽셀)가 없어야 한다 — 넘쳤다면 여기에 걸린다.
+        for box in ((0, 0, int(w * 0.05), h), (int(w * 0.95), 0, w, h)):
+            assert img.crop(box).convert("L").getextrema()[1] < 60
+
+
+def test_env_fallback_voice_gets_its_family_rate_and_a_safe_second_try(monkeypatch):
+    """POPORY_TTS_FALLBACK_VOICE 로 바꾼 대체 음성은 계열 말속도로 읽고, 합성이 실패하면 기본 대체 음성으로 다시 시도한다."""
+    calls = []
+
+    def fake(text, voice="x", speaking_rate=None):
+        calls.append((voice, speaking_rate))
+        return None if "Iapetus" in voice else b"ok"
+    monkeypatch.setattr(_video, "synthesize", fake)
+    monkeypatch.setattr(_video, "FALLBACK_VOICE", "ko-KR-Chirp3-HD-Iapetus")
+    monkeypatch.delenv("POPORY_TTS_FALLBACK_RATE", raising=False)
+    assert _video._synth_cloud("문장입니다.", "ko-KR-Chirp3-HD-Iapetus") == b"ok"
+    assert calls == [("ko-KR-Chirp3-HD-Iapetus", 1.06), (_video.DEFAULT_FALLBACK_VOICE, None)]
+    # 사용자가 고른 음성·기본 대체 음성은 예전 그대로(말속도 인자 없이 한 번).
+    calls.clear()
+    assert _video._synth_cloud("문장입니다.", "ko-KR-Chirp3-HD-Aoede") == b"ok"
+    monkeypatch.setattr(_video, "FALLBACK_VOICE", _video.DEFAULT_FALLBACK_VOICE)
+    assert _video._synth_cloud("문장입니다.", _video.DEFAULT_FALLBACK_VOICE) == b"ok"
+    assert calls == [("ko-KR-Chirp3-HD-Aoede", None), (_video.DEFAULT_FALLBACK_VOICE, None)]
+
+
+def test_fallback_rate_follows_family_unless_overridden(monkeypatch):
+    from popory_content import tts
+    monkeypatch.delenv("POPORY_TTS_FALLBACK_RATE", raising=False)
+    assert tts.fallback_rate("ko-KR-Chirp3-HD-Iapetus") == 1.06
+    assert tts.fallback_rate("ko-KR-Neural2-C") == 1.0
+    monkeypatch.setenv("POPORY_TTS_FALLBACK_RATE", "0.98")
+    assert tts.fallback_rate("ko-KR-Chirp3-HD-Iapetus") == 0.98
+    monkeypatch.setenv("POPORY_TTS_FALLBACK_RATE", "빠르게")           # 못 읽는 값은 무시
+    assert tts.fallback_rate("ko-KR-Chirp3-HD-Iapetus") == 1.06
+
+
+def test_sentence_gap_default_is_unchanged_and_chapter_gap_follows():
+    """문장 사이 호흡 기본값은 귀로 정한 0.7 그대로다(POPORY_SENTENCE_GAP 은 들어 보고 줄일 때만 쓴다)."""
+    import importlib
+    import os
+    assert "POPORY_SENTENCE_GAP" not in os.environ
+    assert _video.SENTENCE_GAP == 0.7 and _video.CHAPTER_GAP == 2 * _video.SENTENCE_GAP
+
+
+# --- 자연 호흡 방식: 문장 조각으로 자르지 않고 장면 안은 모델 호흡 그대로 ---
+
+def test_render_video_natural_pacing_keeps_scene_audio_whole(monkeypatch, tmp_path):
+    from popory_content import video, gemini_tts
+    _gemini_stub(monkeypatch, tmp_path, video, gemini_tts)
+    monkeypatch.setattr(video, "NATURAL_PACING", True)
+    calls = []
+    monkeypatch.setattr(gemini_tts, "synthesize_scene", _fake_gemini(calls))
+    stats = {}
+    scenes = [{"caption": "a", "narration": "첫 문장입니다. 두 번째 문장이죠."},
+              {"caption": "b", "narration": "다음 장면 첫 문장. 그리고 끝 문장."}]
+    _, _, _, cues = video.render_video(scenes, job_id="gemini_natural", voice="gemini-3.8-flash-tts/Iapetus",
+                                       tts_stats=stats)
+    assert len(calls) == 1 and stats["gemini_requests"] == 1 and "rechunked_scenes" not in stats
+    assert stats["pacing"] == "natural" and len(cues) == 4      # 자막은 그대로 문장 단위
+    work = video.TMP / "video_gemini_natural"
+    assert (work / "g0.wav").exists() and (work / "g1.wav").exists()
+    assert not (work / "g0_0.wav").exists()                      # 문장 조각으로 자르지 않았다
+    assert video.tts_meta("gemini-3.8-flash-tts/Iapetus", stats)["pacing"] == "natural"
+
+
+def test_default_pacing_is_unchanged_until_chosen_by_ear():
+    from popory_content import video
+    assert video.NATURAL_PACING is False and video.NATURAL_MIN_PAUSE == 0.0
+
+
+def test_gemini_scene_audio_natural_carries_cuts_and_stretches_short_breaths(monkeypatch, tmp_path):
+    import wave
+    from popory_content import video, gemini_tts
+    monkeypatch.setattr(gemini_tts, "LEDGER", tmp_path / "ledger.json")
+    monkeypatch.setattr(gemini_tts, "synthesize_scene", _fake_gemini([]))
+    scenes = [{"caption": "a", "narration": "첫 문장입니다. 두 번째 문장이죠."},
+              {"caption": "b", "narration": "다음 장면 첫 문장. 그리고 끝 문장."}]
+
+    def run(tag, min_pause):
+        work = tmp_path / tag
+        work.mkdir()
+        out = video._gemini_scene_audio(scenes, "gemini-3.8-flash-tts/Iapetus", work, {}, natural=True,
+                                        min_pause=min_pause, match=False)
+        secs = []
+        for o in out:
+            with wave.open(str(o["whole"])) as w:
+                secs.append(w.getnframes() / w.getframerate())
+        return out, secs
+
+    plain, secs0 = run("plain", 0.0)
+    assert all("cuts" in o and len(o["cuts"]) == 1 for o in plain)
+    a, b = plain[0]["cuts"][0]
+    assert b - a == pytest.approx(0.4, abs=0.03)                 # 가짜 합성기의 문장 사이 숨 0.4초 그대로
+    stretched, secs1 = run("stretched", 0.7)
+    a, b = stretched[0]["cuts"][0]
+    assert b - a == pytest.approx(0.7, abs=0.03)                 # 짧은 숨만 최소 길이로
+    assert secs1[0] - secs0[0] == pytest.approx(0.3, abs=0.03)
+
+
+def test_gemini_scene_audio_natural_resynthesizes_scene_when_boundary_is_unsure(monkeypatch, tmp_path):
+    from popory_content import video, gemini_tts
+    monkeypatch.setattr(gemini_tts, "LEDGER", tmp_path / "ledger.json")
+    calls = []
+
+    def synth(text, voice):
+        calls.append(text)
+        if "\n\n" in text:                          # 묶음 오디오는 숨이 하나도 없다 → 장면 경계를 못 찾음
+            return _pcm_with_pauses(parts=(3.0,)), 24000
+        return _fake_gemini([])(text, voice)
+
+    monkeypatch.setattr(gemini_tts, "synthesize_scene", synth)
+    stats = {}
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다."}, {"caption": "b", "narration": "셋입니다. 넷이죠."}]
+    out = video._gemini_scene_audio(scenes, "gemini-3.8-flash-tts/Iapetus", tmp_path, stats, natural=True, match=False)
+    assert len(calls) == 3 and stats["rechunked_scenes"] == 2
+    assert all(o and "whole" in o and len(o["cuts"]) == 1 for o in out)   # 다시 합성한 장면도 통째 + 자막용 숨
+
+
+def test_gemini_scene_audio_passes_request_format_only_when_given(monkeypatch, tmp_path):
+    from popory_content import video, gemini_tts
+    monkeypatch.setattr(gemini_tts, "LEDGER", tmp_path / "ledger.json")
+    seen = []
+
+    def synth(text, voice, **kw):
+        seen.append(kw)
+        return _fake_gemini([])(text, voice)
+
+    monkeypatch.setattr(gemini_tts, "synthesize_scene", synth)
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다."}]
+    video._gemini_scene_audio(scenes, "gemini-3.8-flash-tts/Iapetus", tmp_path, {}, match=False)
+    video._gemini_scene_audio(scenes, "gemini-3.8-flash-tts/Iapetus", tmp_path, {}, match=False,
+                              request={"fmt": "structured", "turn_style": ""})
+    assert seen == [{}, {"fmt": "structured", "turn_style": ""}]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg 필요")
+def test_scene_narration_whole_audio_uses_given_cuts_for_subtitles(tmp_path):
+    import math
+    from array import array
+    from popory_content import video, gemini_tts
+    rate = 24000
+    tone = lambda sec: [int(8000 * math.sin(2 * math.pi * 220 * t / rate)) for t in range(int(rate * sec))]
+    pcm = array("h", tone(1.0) + [0] * int(rate * 0.4) + tone(1.2)).tobytes()
+    whole = tmp_path / "g0.wav"
+    gemini_tts.write_wav(pcm, rate, whole)
+    pre = {"whole": whole, "weights": [20, 24], "cuts": [(1.0, 1.4)]}
+    nar = video._scene_narration(0, "첫 문장입니다. 둘째 문장입니다.", pre, "gemini-3.8-flash-tts/Iapetus", tmp_path, {})
+    assert video._duration(nar.audio) == pytest.approx(2.6, abs=0.02)      # 숨까지 그대로 이어진 오디오
+    assert nar.gaps == [0.0]                                               # 따로 넣는 무음이 없다
+    # 다음 문장 자막은 말이 다시 시작되기 0.08초 전에 — 문장 길이에 숨이 들어 있다
+    assert nar.seg_durs == pytest.approx([1.32, 1.28], abs=0.02)
+    # 줄 전환은 숨을 뺀 실제 발화 길이로 나눈다
+    assert nar.speech == pytest.approx([1.0, 1.28], abs=0.02)
+    assert [len(x) / 2 / rate for x in nar.seg_audio] == pytest.approx([1.0, 1.28], abs=0.02)
+
+
+# --- 장면 안 컷 전환: 긴 장면에서 그림을 여러 번 바꾼다 ---
+
+def test_shot_frames_cut_only_where_a_sentence_starts():
+    from popory_content import video
+    fps = video.FPS
+    # 30초 장면, 문장 시작 0·6·13·21·26초 → 3컷이면 10·20초에 가까운 문장 시작(13·21초, 조금 앞)에서 바뀐다
+    frames = video._shot_frames([0.0, 6.0, 13.0, 21.0, 26.0], 30.0, 3, min_len=5.0)
+    assert sum(frames) == 30 * fps and len(frames) == 3
+    lead = round(video.SHOT_LEAD_S * fps)
+    assert frames[0] == 13 * fps - lead and frames[0] + frames[1] == 21 * fps - lead
+    # 컷이 하나면 장면 전체
+    assert video._shot_frames([0.0, 6.0], 30.0, 1) == [30 * fps]
+
+
+def test_shot_frames_drop_cuts_that_would_be_too_short():
+    from popory_content import video
+    fps = video.FPS
+    # 문장이 하나뿐이면 바꿀 자리가 없다
+    assert video._shot_frames([0.0], 20.0, 3) == [20 * fps]
+    # 12초 장면을 5초 이상 컷으로는 둘까지만 나눌 수 있다
+    frames = video._shot_frames([0.0, 3.0, 6.0, 9.0], 12.0, 3, min_len=5.0)
+    assert len(frames) == 2 and sum(frames) == 12 * fps and min(frames) >= 5 * fps
+    # 짧은 장면은 나누지 않는다
+    assert video._shot_frames([0.0, 2.0, 4.0], 7.0, 3, min_len=5.0) == [7 * fps]
+
+
+def test_shots_graph_is_unchanged_for_one_shot_and_concats_many():
+    from popory_content import video
+    assert video._shots_graph(["ZP"], [300], 9) == "[0:v]ZP[v0]"          # 기본(컷 1개)은 예전 그래프 그대로
+    g = video._shots_graph(["A", "B", "C"], [150, 90, 60], 7)
+    assert g.startswith("[0:v]A,fps=30,trim=duration=5.000000,setpts=PTS-STARTPTS,setsar=1[b0];")
+    assert "[7:v]B,fps=30,trim=duration=3.000000" in g and "[8:v]C,fps=30,trim=duration=2.000000" in g
+    assert g.endswith("[b0][b1][b2]concat=n=3:v=1:a=0[v0]")
+
+
+def test_scene_shots_default_is_one():
+    from popory_content import video
+    assert video.SCENE_SHOTS_MAX == 1                                   # 그림 수·한도가 늘어나므로 기본은 꺼 둔다
+
+
+def _capture_runs(monkeypatch, video):
+    """ffmpeg 명령을 기록만 하고, 출력 파일은 빈 파일로 만들어 둔다(뒤 단계가 그 파일을 복사한다)."""
+    cmds = []
+
+    def run(cmd):
+        cmds.append([str(c) for c in cmd])
+        Path(str(cmd[-1])).write_bytes(b"")
+
+    monkeypatch.setattr(video, "_run", run)
+    # 문장 조각은 4초, 장면 오디오(문장 넷 + 사이 무음)는 20초로 본다 — 스텁이 전부 같은 길이를 주면 장면이 문장보다 짧아진다.
+    monkeypatch.setattr(video, "_duration", lambda path: 20.0 if Path(str(path)).name in ("0.wav", "0_chapter.wav") else 4.0)
+    return cmds
+
+
+def test_render_video_uses_extra_images_as_cuts_in_longform_only(monkeypatch, tmp_path):
+    from popory_content import video
+    _render_stub(monkeypatch, tmp_path, video)
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(video, "_master_audio", lambda src, out, bgm, scale=None: None)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 1.0)
+    monkeypatch.setattr(video, "_pan_headroom", lambda size, portrait=False: 0)
+    cmds = _capture_runs(monkeypatch, video)
+    asked = []
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다. 셋입니다. 넷입니다.", "image_prompt": "p0",
+               "extra_image_prompts": ["p1", "p2", "p3"]},
+              {"caption": "b", "narration": "짧은 장면.", "image_prompt": "q0"}]
+    _, missing, total, _ = video.render_video(scenes, job_id="shots", image_fetcher=lambda p: asked.append(p) or b"IMG")
+    assert asked == ["p0", "p1", "p2", "q0"]                            # 장면당 최대 3컷 — 넷째 그림은 만들지 않는다
+    assert (missing, total) == (0, 4)
+    scene0 = next(c for c in cmds if c[-1].endswith("scene_0.mkv"))
+    graph = scene0[scene0.index("-filter_complex") + 1]
+    assert "concat=n=3:v=1:a=0[v0]" in graph
+    assert any(a.endswith("0_s1.png") for a in scene0) and any(a.endswith("0_s2.png") for a in scene0)
+    # 컷이 여럿이면 프레임 수를 못 박는다 — "-t" 만으로는 한 프레임이 더 나가 자막이 장면마다 조금씩 밀린다
+    assert scene0[scene0.index("-frames:v") + 1] == str(20 * video.FPS)
+    scene1 = next(c for c in cmds if c[-1].endswith("scene_1.mkv"))
+    assert "concat=" not in scene1[scene1.index("-filter_complex") + 1]   # 추가 그림이 없는 장면은 예전 그대로
+    assert "-frames:v" not in scene1
+
+    asked.clear()
+    video.render_video(scenes, job_id="shots_p", image_fetcher=lambda p: asked.append(p) or b"IMG", portrait=True)
+    assert asked == ["p0", "q0"]                                        # 쇼츠는 장면이 짧아 적용하지 않는다
+
+
+def test_render_video_drops_failed_extra_image_and_promotes_when_first_fails(monkeypatch, tmp_path):
+    from popory_content import video
+    _render_stub(monkeypatch, tmp_path, video)
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(video, "_master_audio", lambda src, out, bgm, scale=None: None)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 1.0)
+    monkeypatch.setattr(video, "_pan_headroom", lambda size, portrait=False: 0)
+    cards = []
+    monkeypatch.setattr(video, "_render_card", lambda t, s, out, **k: cards.append((out.name, k.get("bg_image_bytes"))))
+    cmds = _capture_runs(monkeypatch, video)
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다. 셋입니다.", "image_prompt": "bad",
+               "extra_image_prompts": ["ok1", "bad2"]}]
+    fetch = lambda p: None if p.startswith("bad") else p.encode()
+    _, missing, total, _ = video.render_video(scenes, job_id="shots_fail", image_fetcher=fetch)
+    assert (missing, total) == (2, 3)                                   # 못 만든 그림은 누락으로 센다
+    assert cards == [("0.png", b"ok1")]                                 # 남은 그림 한 장이 장면 전체를 맡는다(단색 화면 대신)
+    scene0 = next(c for c in cmds if c[-1].endswith("scene_0.mkv"))
+    assert "concat=" not in scene0[scene0.index("-filter_complex") + 1]
+
+
+def test_extra_shot_files_are_named_by_prompt_order_and_stale_ones_removed(monkeypatch, tmp_path):
+    from popory_content import video
+    _render_stub(monkeypatch, tmp_path, video)
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(video, "_master_audio", lambda src, out, bgm, scale=None: None)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 1.0)
+    monkeypatch.setattr(video, "_pan_headroom", lambda size, portrait=False: 0)
+    cards = []
+    monkeypatch.setattr(video, "_render_card", lambda t, s, out, **k: cards.append((out.name, k.get("bg_image_bytes"))))
+    _capture_runs(monkeypatch, video)
+    work = tmp_path / "video_shots_names"
+    work.mkdir()
+    (work / "0_s3.png").write_bytes(b"old")                       # 지난 렌더(다른 대본)가 남긴 추가 컷
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다. 셋입니다. 넷입니다.", "image_prompt": "p0",
+               "extra_image_prompts": ["bad1", "ok2"]}]
+    fetch = lambda p: None if p.startswith("bad") else p.encode()
+    video.render_video(scenes, job_id="shots_names", image_fetcher=fetch)
+    # 첫 추가 그림이 실패해도 둘째 그림의 파일 이름은 '둘째 프롬프트' 그대로다 — 재렌더가 프롬프트와 파일을 짝짓는다
+    assert cards == [("0.png", b"p0"), ("0_s2.png", b"ok2")]
+    assert not (work / "0_s3.png").exists()                       # 남아 있으면 재렌더가 엉뚱한 그림을 다시 쓴다
+
+
+def test_env_int_survives_typos(monkeypatch):
+    from popory_content import video
+    for raw, want in (("", 1), ("abc", 1), ("2.0", 2), ("3", 3), ("99", 4), ("-5", 1)):
+        monkeypatch.setenv("POPORY_SCENE_SHOTS", raw)
+        assert video._env_int("POPORY_SCENE_SHOTS", 1, 1, 4) == want   # 오타 하나로 워커가 뜨지 못하면 안 된다
+
+
+def test_render_video_does_not_generate_images_a_short_scene_cannot_use(monkeypatch, tmp_path):
+    from popory_content import video
+    _render_stub(monkeypatch, tmp_path, video)
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(video, "_master_audio", lambda src, out, bgm, scale=None: None)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    monkeypatch.setattr(video, "_pan_headroom", lambda size, portrait=False: 0)
+    _capture_runs(monkeypatch, video)                                   # 장면 20초, 문장 시작 0·4.7·9.4·14.1초
+    asked = []
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다. 셋입니다. 넷입니다.", "image_prompt": "p0",
+               "extra_image_prompts": ["p1", "p2"]}]
+    monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 8.0)                 # 8초 이상 컷으로는 둘까지만 나눌 수 있다
+    _, missing, total, _ = video.render_video(scenes, job_id="shots_short", image_fetcher=lambda p: asked.append(p) or b"IMG")
+    assert asked == ["p0", "p1"] and (missing, total) == (0, 2)         # 쓰지 못할 셋째 그림은 만들지 않는다

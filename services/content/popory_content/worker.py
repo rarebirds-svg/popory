@@ -18,14 +18,14 @@ from popory_content.generate import (generate, GenerateError, generate_youtube_p
                                      usage_limited)
 from popory_content.video_prompt import build_shorts_system_prompt, build_shorts_user_message
 from popory_content.video import make_video, media_tools_problem, VideoError, render_thumbnail, render_video, tts_meta, TMP
-from popory_content.rerender import (parse_script, load_backgrounds, build_scenes, scene_records,
-                                     image_fetcher as rerender_fetcher)
+from popory_content.rerender import (parse_script, load_backgrounds, load_extra_backgrounds, build_scenes,
+                                     scene_records, image_fetcher as rerender_fetcher)
 from popory_content.subtitles import to_srt
 from popory_content.translate import translate_lines
 from popory_content.youtube_upload import upload, upload_caption, set_thumbnail
 from popory_content.options import parse_options, parse_shorts_options, SCENE_COUNT, SHORT_SCENE_COUNT, VOICE, STYLE
 from popory_content.jwt_signer import KeyMaterial, sign_for_portal
-from popory_content.portal_client import PortalClient, PortalError
+from popory_content.portal_client import MultipartUnsupported, PortalClient, PortalError
 from popory_content.log import append_log
 from popory_content import runtime_info
 from popory_content.usage import cached_claude_usage
@@ -113,6 +113,40 @@ def _release(client, job_id: str) -> None:
                               "job": job_id, "error": str(e)[:200]})
 
 
+# 영상 올리기. 한 요청 본문은 Cloudflare 엣지 한도(100MB)를 넘지 못한다 — 이 한도에 맞추느라 롱폼을 1.2Mbps 로 눌러
+# 인코딩해 왔다(video._x264_q). 이 크기를 넘는 영상은 조각으로 나눠 올린다(포털 API 가 조각 업로드를 지원해야 한다).
+# 기본 인코딩 설정에서는 영상이 이 크기를 넘지 않으므로 예전과 똑같이 한 번에 올라간다 — 화질 상한
+# (POPORY_VIDEO_CRF·POPORY_VIDEO_MAXRATE)을 올린 뒤에야 조각 경로를 탄다.
+def _env_mb(name: str, default: int, lo: int, hi: int) -> int:
+    """MB 단위 환경변수를 [lo, hi] 로 읽어 바이트로. 빈 값·숫자가 아닌 값은 기본값 — 오타로 워커가 뜨지 못하면 안 된다."""
+    try:
+        value = int(float((os.environ.get(name) or "").strip() or default))
+    except ValueError:
+        value = default
+    return max(lo, min(hi, value)) * 1024 * 1024
+
+
+VIDEO_SINGLE_PUT_MAX_BYTES = _env_mb("POPORY_VIDEO_SINGLE_PUT_MB", 90, 1, 95)
+# R2 규칙: 마지막을 뺀 조각은 5MiB 이상이고 크기가 같아야 한다. 조각 하나도 엣지 한도 안이어야 한다.
+VIDEO_PART_BYTES = _env_mb("POPORY_VIDEO_PART_MB", 32, 5, 90)
+
+
+def _upload_video(client, job_id: str, mp4: Path) -> None:
+    def single() -> None:
+        client.put_binary(f"/api/content/jobs/{job_id}/video", data=mp4.read_bytes(), content_type="video/mp4")
+
+    if mp4.stat().st_size <= VIDEO_SINGLE_PUT_MAX_BYTES:
+        single()
+        return
+    try:
+        client.put_video_multipart(job_id, mp4, part_bytes=VIDEO_PART_BYTES)
+    except MultipartUnsupported:
+        # 포털 API 가 아직 조각 업로드를 모른다(워커만 먼저 갱신된 경우). 예전처럼 한 번에 올려 본다 — 엣지 한도
+        # 안쪽(90~100MB)이면 그대로 올라가고, 넘으면 예전과 같은 413 으로 실패한다. 배포 순서 때문에 전에 되던 영상이
+        # 안 되는 일은 없게 한다.
+        single()
+
+
 def run_once(client) -> bool:
     """큐에서 한 건 처리. 처리했으면 True, 큐가 비었으면 False."""
     data = client.post("/api/content/jobs/claim", json=None)
@@ -146,7 +180,7 @@ def run_once(client) -> bool:
             _log_tts_fallback(job_id, meta)
             _log_sync(job_id, meta)
             _log_scene_match(job_id, meta)
-            client.put_binary(f"/api/content/jobs/{job_id}/video", data=mp4.read_bytes(), content_type="video/mp4")
+            _upload_video(client, job_id, mp4)
             _store_subtitles(client, job_id, cues)
             script = "\n\n".join(f"[{s['caption']}]\n{s['narration']}" for s in scenes)
             _maybe_put_thumbnail(client, job_id, meta, portrait=False, anchor=anchor)
@@ -168,7 +202,7 @@ def run_once(client) -> bool:
             _log_tts_fallback(job_id, meta)
             _log_sync(job_id, meta)
             _log_scene_match(job_id, meta)
-            client.put_binary(f"/api/content/jobs/{job_id}/video", data=mp4.read_bytes(), content_type="video/mp4")
+            _upload_video(client, job_id, mp4)
             _store_subtitles(client, job_id, cues)
             script = "\n\n".join(f"[{s['caption']}]\n{s['narration']}" for s in scenes)
             _maybe_put_thumbnail(client, job_id, meta, portrait=True, anchor=anchor)
@@ -295,13 +329,14 @@ def _rerender_video(client, job: dict, draft: str | None, portrait: bool) -> Non
         meta.pop(key, None)
     script = parse_script(draft)
     backgrounds = load_backgrounds(TMP / f"video_{job_id}", len(script))
-    scenes = build_scenes(script, meta, backgrounds)
+    extras = load_extra_backgrounds(TMP / f"video_{job_id}") if backgrounds else {}
+    scenes = build_scenes(script, meta, backgrounds, extras)
     anchor = StyleAnchor(IMAGE_STYLE_ANCHOR)
     if backgrounds:
         # 일부 장면만 새로 그려야 할 때 남은 배경의 톤을 따르게 한다.
         anchor.adopt(backgrounds[min(backgrounds)])
     shape = "portrait" if portrait else "landscape"
-    fetch = rerender_fetcher(backgrounds, lambda p: _safe_image(client, p, job_id, anchor, shape))
+    fetch = rerender_fetcher(backgrounds, lambda p: _safe_image(client, p, job_id, anchor, shape), extras)
     voice = VOICE[opts["voice"]]
     tts_stats: dict = {}
     mp4, img_missing, img_total, cues = render_video(scenes, job_id=job_id, image_fetcher=fetch, voice=voice,
@@ -319,7 +354,7 @@ def _rerender_video(client, job: dict, draft: str | None, portrait: bool) -> Non
                           "commit": meta["worker_commit"],
                           "reused_backgrounds": len(backgrounds), "scenes": len(scenes),
                           "voice": meta["tts"].get("voice")})
-    client.put_binary(f"/api/content/jobs/{job_id}/video", data=mp4.read_bytes(), content_type="video/mp4")
+    _upload_video(client, job_id, mp4)
     _store_subtitles(client, job_id, cues)
     _finalize_video(client, job_id, draft, meta, img_missing, img_total)
 

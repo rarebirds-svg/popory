@@ -11,7 +11,7 @@ import zlib
 from array import array
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -23,7 +23,7 @@ from popory_content.rerender import scene_records
 from popory_content import sync_check
 from popory_content import gemini_tts
 from popory_content import tts as _tts
-from popory_content.options import FALLBACK_VOICE
+from popory_content.options import DEFAULT_FALLBACK_VOICE, FALLBACK_VOICE
 from popory_content.tts import synthesize, spoken_text, voice_family
 from popory_content.video_prompt import build_video_system_prompt, build_video_user_message
 from popory_content.video_contract import parse_video
@@ -112,7 +112,9 @@ def generate_scenes(*, topic: str, sources: list[dict[str, Any]], style_samples:
                     feature: str = "video_script") -> tuple[list[dict[str, Any]], dict[str, Any]]:
     sp_builder = system_prompt_builder or build_video_system_prompt
     um_builder = user_msg_builder or build_video_user_message
-    sp = sp_builder(style_samples, scene_count=scene_count, image_style_kw=image_style_kw)
+    # 장면 안 컷 전환은 롱폼만(쇼츠는 장면이 짧다). 꺼져 있으면 인자를 넘기지 않아 프롬프트가 예전과 같다.
+    extra = {"shots_max": SCENE_SHOTS_MAX} if feature == "video_script" and SCENE_SHOTS_MAX > 1 else {}
+    sp = sp_builder(style_samples, scene_count=scene_count, image_style_kw=image_style_kw, **extra)
     um = um_builder(topic, sources)
     # 롱폼과 쇼츠는 대본 성격이 달라 어드민에서 따로 고를 수 있다(feature 로 갈린다).
     # 엔딩 CTA 보장은 롱폼만 — 쇼츠는 60초 안에 CTA 를 넣지 않는다.
@@ -299,8 +301,9 @@ def _render_headline_png(title: str, out_png: Path, portrait: bool = False) -> N
 
 
 def _render_graphic_card_png(card: dict[str, Any], out_png: Path, portrait: bool = False) -> None:
-    """명언·핵심 요약 카드를 어두운 배경 + 큰 글씨로 렌더한다(카드 클립의 배경).
-    quote: 큰 따옴표 + 문장 + 출처 줄. keypoints: 제목 + 번호 매긴 항목. 상단엔 브랜드 키커."""
+    """명언·숫자·핵심 요약 카드를 어두운 배경 + 큰 글씨로 렌더한다(카드 클립의 배경).
+    quote: 큰 따옴표 + 문장 + 출처 줄. stat: 큰 숫자 + 설명 한 줄. keypoints: 제목 + 번호 매긴 항목.
+    상단엔 브랜드 키커."""
     w, h = (PORTRAIT_W, PORTRAIT_H) if portrait else (LANDSCAPE_W, LANDSCAPE_H)
     img = Image.new("RGB", (w, h), CARD_BG)
     d = ImageDraw.Draw(img)
@@ -318,6 +321,21 @@ def _render_graphic_card_png(card: dict[str, Any], out_png: Path, portrait: bool
             src_font = ImageFont.truetype(FONT_PATH, 40 if portrait else 46)
             d.text((w / 2, h - (420 if portrait else 200)), f"— {card['source']}", font=src_font,
                    fill=(200, 205, 215), anchor="ma")
+    elif card.get("type") == "stat":
+        # 숫자 하나를 화면에서 가장 크게. 글자 수가 늘면 폭을 넘지 않게 크기를 줄인다(여백 포함 화면 폭의 80%).
+        value = str(card.get("value", ""))
+        size = 200 if portrait else 260
+        value_font = ImageFont.truetype(FONT_PATH, size, index=FONT_INDEX_BOLD)
+        while size > 80 and d.textlength(value, font=value_font) > w * 0.8:
+            size -= 12
+            value_font = ImageFont.truetype(FONT_PATH, size, index=FONT_INDEX_BOLD)
+        d.text((w / 2, h / 2 - (40 if card.get("label") else 0)), value, font=value_font,
+               fill=CARD_ACCENT, anchor="mm")
+        if card.get("label"):
+            label_font = ImageFont.truetype(FONT_PATH, 52 if portrait else 60)
+            label = "\n".join(textwrap.wrap(str(card["label"]), width=14 if portrait else 24))
+            d.multiline_text((w / 2, h / 2 + size / 2 + 30), label, font=label_font,
+                             fill=(230, 234, 240), anchor="ma", align="center", spacing=14)
     else:
         title_font = ImageFont.truetype(FONT_PATH, 64 if portrait else 80, index=FONT_INDEX_BOLD)
         item_font = ImageFont.truetype(FONT_PATH, 54 if portrait else 66)
@@ -451,7 +469,9 @@ def _split_sentences(text: str) -> list[str]:
 
 # 문장별 TTS 클립 사이에 넣는 호흡(무음) 길이(초). 자막 타이밍이 이 값을 그대로 반영한다.
 # 0.35는 마침표 뒤 다음 문장이 급하게 시작돼, 차분한 낭독 톤을 위해 0.7로 늘림.
-SENTENCE_GAP = 0.7
+# 2026-11 점검: 10분 롱폼에 문장·장면 사이 무음이 합쳐 1분 반쯤 들어간다. 기본값은 귀로 정한 0.7 그대로 두고,
+# POPORY_SENTENCE_GAP 으로 줄여 들어 볼 수 있게 했다(장면 사이 CHAPTER_GAP 은 이 값의 2배로 같이 움직인다).
+SENTENCE_GAP = float(os.environ.get("POPORY_SENTENCE_GAP", "0.7"))
 # 챕터(상단 헤드라인)가 바뀌는 장면 경계에 넣는 호흡(무음) 길이(초). 문장 사이(마침표)보다
 # 길게 둬야 한 챕터가 끝났음이 청각적으로 구분된다 → 마침표 인터벌의 2배.
 CHAPTER_GAP = 2 * SENTENCE_GAP
@@ -496,6 +516,29 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
         return default
     return min(hi, max(lo, v))
 
+
+
+# 자연 호흡 방식(2026-11, 기본 꺼짐). Gemini 가 한 번에 읽은 음성을 문장 조각으로 잘라 고정 무음(SENTENCE_GAP·
+# QUESTION_GAP)으로 다시 잇지 않고, 장면 안에서는 모델이 낸 호흡 그대로 쓴다. 문장 경계는 자막 시점으로만 쓴다.
+# 배경: 모든 문장 사이가 똑같은 길이의 디지털 무음이고 문장마다 페이드가 걸려 '기계적'으로 들린다는 피드백
+# (2026-11-27). 화자를 고를 때 들은 비교 도구의 소리(원고 한 번에 합성한 원본)와 영상에 나간 소리(자르고 다시
+# 이은 것)가 달랐다. **기본값은 귀로 확인한 뒤에 바꾼다** — scripts/compare_voices.py 가 두 방식을 나란히 들려준다.
+NATURAL_PACING = os.environ.get("POPORY_TTS_NATURAL", "0") == "1"
+# 자연 호흡에서 문장 사이 숨의 최소 길이(초). 0 이면 모델 호흡 그대로. 예전에 문장 사이 0.35초가 급하다는 피드백으로
+# 0.7초가 됐으므로, 모델 호흡이 급하게 들리면 0.4~0.5 로 올려 본다(짧은 숨만 늘리고 긴 숨은 그대로 둔다).
+NATURAL_MIN_PAUSE = _env_float("POPORY_TTS_NATURAL_MIN_PAUSE", 0.0, 0.0, 1.5)
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    """정수 환경변수를 [lo, hi] 로 읽는다. 빈 값·숫자가 아닌 값은 기본값 — 오타 하나로 워커가 뜨지 못하면 안 된다."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return default
+    return max(lo, min(hi, value))
 
 
 def _gaps_for(sentences: list[str], gap: float = SENTENCE_GAP,
@@ -672,12 +715,13 @@ def _decode_pcm(path: Path, rate: int = 24000) -> "bytes | None":
         return None
 
 
-def _snap_chunk_cuts(audio: Path, chunks: list[str], speech_dur: float,
+def _snap_chunk_cuts(audio: "Path | bytes", chunks: list[str], speech_dur: float,
                      min_pause_ms: int = SNAP_MIN_PAUSE_MS) -> "list[float] | None":
     """문장 오디오에서 자막 줄 사이 전환 시점(문장 시작 기준 초)을 숨 위치로 맞춘다.
     예상 위치(발화량 비례) 근처에 숨이 없으면 그 경계는 예상 위치 그대로 둔다.
-    장면 통째 오디오의 문장 경계를 찾을 때도 쓴다(chunks=문장, min_pause_ms 를 문장 숨 길이로)."""
-    pcm = _decode_pcm(audio)
+    장면 통째 오디오의 문장 경계를 찾을 때도 쓴다(chunks=문장, min_pause_ms 를 문장 숨 길이로).
+    audio 는 파일이거나, 이미 풀어 둔 24kHz 모노 16비트 PCM(장면 통째 오디오에서 떼어 낸 문장 구간)."""
+    pcm = audio if isinstance(audio, (bytes, bytearray)) else _decode_pcm(audio)
     if not pcm:
         return None
     pauses = gemini_tts.pause_spans(pcm, 24000, min_pause_ms)
@@ -816,6 +860,53 @@ def _pan_amplitude(dur: float, headroom: int) -> int:
     여유를 넘지 않는다. 여유를 넘겨 잡으면 확대를 더 해야 해서 화질이 깎인다."""
     amp = min(int(PAN_RATE_PX_PER_SEC * dur), max(0, headroom))
     return amp if amp >= PAN_MIN_PX else 0
+
+
+# 장면 안 컷 전환(2026-11, 기본 1 = 꺼짐). 롱폼은 장면이 30~50초라 그림 한 장이 줌·패닝만으로 그 시간을 버틴다.
+# 2 이상이면 대본이 장면마다 추가 이미지 프롬프트(extra_image_prompts)를 내고, 한 장면 안에서 그림을 바꾼다.
+# **그림 수가 그만큼 늘어난다** — 16장면 × 3컷이면 하루 48장이라 Cloudflare 무료 한도(하루 1만 뉴런)를 거의 다 쓰고,
+# 넘치면 로컬 생성으로 내려간다. 이미지 검수(claude) 호출도 같이 늘어난다. 쇼츠는 장면이 7초 안팎이라 적용하지 않는다.
+SCENE_SHOTS_MAX = _env_int("POPORY_SCENE_SHOTS", 1, 1, 4)
+# 컷 하나의 최소 길이. 이보다 짧게 나뉘면 그 컷은 만들지 않는다(그림이 너무 빨리 바뀌면 산만하다).
+SHOT_MIN_SECONDS = _env_float("POPORY_SHOT_MIN_SECONDS", 5.0, 2.0, 30.0)
+# 컷은 다음 문장이 시작되기 조금 전(문장 사이 숨)에 둔다 — 말과 동시에 바뀌는 것보다 자연스럽다.
+SHOT_LEAD_S = 0.15
+
+
+def _shot_frames(sentence_starts: list[float], dur: float, shots: int,
+                 min_len: "float | None" = None) -> list[int]:
+    """장면(dur 초)을 최대 shots 개의 컷으로 나눈 컷별 프레임 수(합 = 장면 프레임 수).
+
+    컷은 **문장이 시작되는 자리에만** 둔다 — 말 중간에 그림이 바뀌면 산만하다. 고르게 나눈 위치에 가장 가까운
+    문장 시작을 고르고, 컷이 min_len 보다 짧아지는 자리는 건너뛴다(그래서 컷 수가 shots 보다 적을 수 있다)."""
+    total = max(1, round(dur * FPS))
+    if shots <= 1:
+        return [total]
+    low = round((SHOT_MIN_SECONDS if min_len is None else min_len) * FPS)
+    cands = sorted({round((t - SHOT_LEAD_S) * FPS) for t in sentence_starts[1:]})
+    cuts: list[int] = []
+    for k in range(1, shots):
+        last = cuts[-1] if cuts else 0
+        ok = [f for f in cands if f - last >= low and total - f >= low]
+        if not ok:
+            break
+        cuts.append(min(ok, key=lambda f: abs(f - total * k / shots)))
+    edges = [0, *cuts, total]
+    return [edges[i + 1] - edges[i] for i in range(len(edges) - 1)]
+
+
+def _shots_graph(filters: list[str], frames: list[int], extra_input_start: int) -> str:
+    """컷별 줌 필터를 순서대로 이어 [v0] 을 만드는 필터 그래프. 첫 컷은 입력 0, 나머지는 extra_input_start 부터.
+    컷이 하나면 예전과 같은 그래프다."""
+    if len(filters) == 1:
+        return f"[0:v]{filters[0]}[v0]"
+    parts = []
+    for k, (vf, n) in enumerate(zip(filters, frames)):
+        src = 0 if k == 0 else extra_input_start + k - 1
+        # 정지 이미지 입력은 끝이 없으므로 컷 길이만큼만 잘라 낸다(프레임 경계에 맞춘 길이라 컷 사이에 틈이 없다).
+        parts.append(f"[{src}:v]{vf},fps={FPS},trim=duration={n / FPS:.6f},setpts=PTS-STARTPTS,setsar=1[b{k}]")
+    joined = "".join(f"[b{k}]" for k in range(len(filters)))
+    return ";".join(parts) + f";{joined}concat=n={len(filters)}:v=1:a=0[v0]"
 
 
 def _zoompan_filter(dur: float, portrait: bool = False, variant: int = 0,
@@ -982,6 +1073,16 @@ def _master_audio(src: Path, out: Path, bgm: Path | None) -> None:
 
 
 # 묵직한 중저음 정도(반음). 0이면 미적용(기본). env로 켤 수 있음.
+def _synth_cloud(sent: str, voice: str) -> bytes | None:
+    """Cloud TTS 로 한 문장. 환경변수로 바꾼 대체 음성(POPORY_TTS_FALLBACK_VOICE)은 계열에 맞는 말속도로 읽고,
+    합성에 실패하면(계정에 없는 화자 등) 검증된 기본 대체 음성으로 한 번 더 시도한다 — 화자 이름 오타 하나로
+    영상 전체가 macOS say 로 내려가면 안 된다."""
+    if voice == FALLBACK_VOICE and FALLBACK_VOICE != DEFAULT_FALLBACK_VOICE:
+        return (synthesize(sent, voice=voice, speaking_rate=_tts.fallback_rate(voice))
+                or synthesize(sent, voice=DEFAULT_FALLBACK_VOICE))
+    return synthesize(sent, voice=voice)
+
+
 VOICE_DEEPEN_SEMITONES = float(os.environ.get("POPORY_VOICE_DEEPEN_SEMITONES", "0"))
 
 
@@ -1004,6 +1105,79 @@ def _deepen_voice(audio: Path) -> Path:
         return audio
 
 
+class _Narration(NamedTuple):
+    """한 장면의 내레이션 오디오와 자막 시점 계산에 쓰는 값들."""
+    sentences: list[str]
+    audio: Path                      # 문장 사이 호흡까지 든 장면 오디오(장면 뒤 무음은 아직 없음)
+    seg_durs: list[float]            # 문장별 길이 — 자막 구간(_spans_from_durations)의 재료
+    gaps: list[float]                # 문장 사이에 따로 넣은 무음(통째 오디오면 0 — 숨이 seg_durs 에 들어 있다)
+    speech: list[float]              # 문장별 실제 발화 길이 — 한 문장 안의 줄 전환을 나눌 때 쓴다
+    seg_audio: "list[Path | bytes]"  # 문장별 오디오(파일 또는 PCM) — 줄 전환을 숨에 맞출 때 본다. 없으면 빈 목록
+
+
+def _scene_narration(i: int, narration: str, pre: "dict[str, Any] | None", voice: str, work: Path,
+                     tts_stats: dict[str, Any]) -> _Narration:
+    """장면 i 의 내레이션 오디오를 만든다. pre 는 _gemini_scene_audio 가 미리 합성해 둔 그 장면 결과(없으면 Cloud TTS).
+
+    문장별로 합성·실측해 이어붙인다. 자막을 실제 음성 구간에 정확히 맞추기 위함
+    (글자수 비례 추정은 [pause]·속도편차로 뒤로 갈수록 어긋났다). 문장 사이엔 짧은 호흡(무음)."""
+    sentences = _split_sentences(narration) or [narration.strip() or " "]
+    seg_audios: "list[Path | bytes]" = []
+    seg_durs: list[float] = []
+    audio = work / f"{i}.wav"   # 무손실 — MP3 는 앞뒤 채움으로 실제 길이와 잰 길이가 어긋난다
+    gaps = _gaps_for(sentences)  # 질문 뒤엔 QUESTION_GAP — 자막 스팬도 같은 리스트를 쓴다
+    tts_stats["sentences"] = tts_stats.get("sentences", 0) + len(sentences)
+    if pre and "segments" in pre:
+        # 장면 단위로 합성한 뒤 무음에서 문장별로 나눈 조각 — 이후는 Cloud TTS 문장별 경로와 같다.
+        seg_audios = [_deepen_voice(p) for p in pre["segments"]]
+        seg_durs = [_duration(p) for p in seg_audios]
+        _concat_audio_with_gaps(seg_audios, gaps, audio)
+        return _Narration(sentences, audio, seg_durs, gaps, list(seg_durs), seg_audios)
+    if pre:
+        # 장면 통째 오디오 — 모델이 낸 호흡 그대로 쓴다. 자연 호흡 방식의 모든 장면과, 문장 경계를 못 찾은 장면이
+        # 여기로 온다. 자막은 문장 사이 숨에서 나눈다.
+        whole = _deepen_voice(pre["whole"])
+        _run([FFMPEG_BIN, "-y", "-i", str(whole), str(audio)])
+        total = _duration(audio)
+        w = [max(1, x) for x in pre["weights"]]
+        seg_durs = [total * x / sum(w) for x in w]
+        speech = list(seg_durs)
+        gaps = [0.0] * (len(sentences) - 1)
+        # 발화량 비례만으로는 장면 뒤로 갈수록 자막이 말과 어긋난다 — 문장 조각 정렬과 같은 방식(말빠르기
+        # 일관성 + 숨 길이)으로 문장 사이 숨을 골라 경계로 쓴다. 다음 줄은 말이 다시 시작되기 조금 전에.
+        # 자연 호흡 방식은 묶음 전체를 정렬할 때 고른 숨(cuts)을 그대로 받는다.
+        spans = pre.get("cuts")
+        pcm = _decode_pcm(audio) if len(sentences) > 1 else None
+        if spans is None and pcm:
+            spans = gemini_tts.sentence_cuts(pcm, 24000, w)
+        if spans and len(spans) == len(sentences) - 1:
+            cuts = [max(a, b - SNAP_LEAD_S) for a, b in spans]
+            bounds = [0.0, *cuts, total]
+            seg_durs = [max(0.05, bounds[k + 1] - bounds[k]) for k in range(len(sentences))]
+            # 문장의 실제 발화는 다음 숨이 시작될 때 끝난다 — 줄 전환을 나눌 땐 숨을 뺀 길이로 센다.
+            ends = [a for a, _ in spans] + [total]
+            speech = [max(0.05, ends[k] - bounds[k]) for k in range(len(sentences))]
+            if pcm:
+                seg_audios = [pcm[int(bounds[k] * 24000) * 2:int(ends[k] * 24000) * 2] for k in range(len(sentences))]
+        return _Narration(sentences, audio, seg_durs, gaps, speech, seg_audios)
+    for j, sent in enumerate(sentences):
+        # 내레이션이 빈 장면만 여기로 온다면 Gemini 이름을 Cloud TTS 에 보내지 않는다.
+        seg_bytes = _synth_cloud(sent, FALLBACK_VOICE if gemini_tts.is_gemini_voice(voice) else voice)
+        if seg_bytes:
+            seg = work / f"{i}_{j}.mp3"
+            seg.write_bytes(seg_bytes)
+        else:
+            seg = work / f"{i}_{j}.aiff"
+            _run([SAY_BIN, "-v", SAY_VOICE, "-o", str(seg), sent])
+            tts_stats["fallback"] = tts_stats.get("fallback", 0) + 1
+        seg = _to_wav(seg)        # 문장 길이를 실제 디코드 길이로 재기 위해 무손실로 푼다
+        seg = _deepen_voice(seg)  # 묵직한 중저음으로 변형(길이 보존)
+        seg_audios.append(seg)
+        seg_durs.append(_duration(seg))
+    _concat_audio_with_gaps(seg_audios, gaps, audio)
+    return _Narration(sentences, audio, seg_durs, gaps, list(seg_durs), seg_audios)
+
+
 def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
                  image_fetcher: Any = None, voice: str = "ko-KR-Chirp3-HD-Aoede",
                  portrait: bool = False,
@@ -1022,6 +1196,7 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
     clips: list[Path] = []
     scene_local_cues: list[list[Cue]] = []
     motion = MOTION_SHORTS if portrait else MOTION_LONGFORM
+    shots_max = 1 if portrait else SCENE_SHOTS_MAX
     images_missing = 0
     images_total = 0
     # 줌 무빙 시작점을 job_id로 정해 같은 작업은 항상 같은 결과가 나오게 한다(_pick_bgm과 같은 방식).
@@ -1060,52 +1235,8 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
             images_total += 1
             if bg_bytes is None:
                 images_missing += 1
-        # 문장별로 합성·실측해 이어붙인다. 자막을 실제 음성 구간에 정확히 맞추기 위함
-        # (글자수 비례 추정은 [pause]·속도편차로 뒤로 갈수록 어긋났다). 문장 사이엔 짧은 호흡(무음).
-        sentences = _split_sentences(narration) or [narration.strip() or " "]
-        seg_audios: list[Path] = []
-        seg_durs: list[float] = []
-        audio = work / f"{i}.wav"   # 무손실 — MP3 는 앞뒤 채움으로 실제 길이와 잰 길이가 어긋난다
-        gaps = _gaps_for(sentences)  # 질문 뒤엔 QUESTION_GAP — 자막 스팬도 같은 리스트를 쓴다
-        pre = scene_audio[i] if scene_audio else None
-        tts_stats["sentences"] = tts_stats.get("sentences", 0) + len(sentences)
-        if pre and "segments" in pre:
-            # 장면 단위로 합성한 뒤 무음에서 문장별로 나눈 조각 — 이후는 Cloud TTS 문장별 경로와 같다.
-            seg_audios = [_deepen_voice(p) for p in pre["segments"]]
-            seg_durs = [_duration(p) for p in seg_audios]
-            _concat_audio_with_gaps(seg_audios, gaps, audio)
-        elif pre:
-            # 문장 경계를 못 찾은 장면 — 모델이 낸 호흡 그대로 통째로 쓰고, 자막은 발화량 비례로 나눈다.
-            whole = _deepen_voice(pre["whole"])
-            _run([FFMPEG_BIN, "-y", "-i", str(whole), str(audio)])
-            total = _duration(audio)
-            w = [max(1, x) for x in pre["weights"]]
-            seg_durs = [total * x / sum(w) for x in w]
-            gaps = [0.0] * (len(sentences) - 1)
-            # 발화량 비례만으로는 장면 뒤로 갈수록 자막이 말과 어긋난다 — 문장 조각 정렬과 같은 방식(말빠르기
-            # 일관성 + 숨 길이)으로 문장 사이 숨을 골라 경계로 쓴다. 다음 줄은 말이 다시 시작되기 조금 전에.
-            pcm = _decode_pcm(audio) if len(sentences) > 1 else None
-            spans = gemini_tts.sentence_cuts(pcm, 24000, w) if pcm else None
-            if spans and len(spans) == len(sentences) - 1:
-                cuts = [max(a, b - SNAP_LEAD_S) for a, b in spans]
-                bounds = [0.0, *cuts, total]
-                seg_durs = [max(0.05, bounds[k + 1] - bounds[k]) for k in range(len(sentences))]
-        else:
-            for j, sent in enumerate(sentences):
-                # 내레이션이 빈 장면만 여기로 온다면 Gemini 이름을 Cloud TTS 에 보내지 않는다.
-                seg_bytes = synthesize(sent, voice=FALLBACK_VOICE if gemini_tts.is_gemini_voice(voice) else voice)
-                if seg_bytes:
-                    seg = work / f"{i}_{j}.mp3"
-                    seg.write_bytes(seg_bytes)
-                else:
-                    seg = work / f"{i}_{j}.aiff"
-                    _run([SAY_BIN, "-v", SAY_VOICE, "-o", str(seg), sent])
-                    tts_stats["fallback"] = tts_stats.get("fallback", 0) + 1
-                seg = _to_wav(seg)        # 문장 길이를 실제 디코드 길이로 재기 위해 무손실로 푼다
-                seg = _deepen_voice(seg)  # 묵직한 중저음으로 변형(길이 보존)
-                seg_audios.append(seg)
-                seg_durs.append(_duration(seg))
-            _concat_audio_with_gaps(seg_audios, gaps, audio)
+        nar = _scene_narration(i, narration, scene_audio[i] if scene_audio else None, voice, work, tts_stats)
+        sentences, audio, seg_durs, gaps = nar.sentences, nar.audio, nar.seg_durs, nar.gaps
         # 챕터(상단 헤드라인)가 바뀌는 장면 경계엔 문장 사이보다 긴 호흡을 둔다(마지막 장면 뒤엔
         # 불필요). 무음은 클립에 포함되므로 dur·clip_durations에 반영돼 cue 오프셋이 자동 정합.
         # 장면 전환 크로스페이드(XFADE_TD)가 이 무음 끝을 살짝 먹어 실제 정적은 조금 짧게 들린다.
@@ -1115,24 +1246,62 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
             audio = padded
         # 클립 길이를 프레임 경계로 올리고(_frame_align) 오디오도 같은 길이로 맞춘다 — 자막 시점은 그대로다.
         dur = _frame_align(_duration(audio))
-        # 커버 크롭이 버리던 여유만큼 캔버스를 키워 그 안에서 패닝한다(확대율은 그대로 → 화질 손실 없음).
-        pan_px = _pan_amplitude(dur, _pan_headroom(_image_size(bg_bytes), portrait)) if motion else 0
-        fw, fh = (PORTRAIT_W, PORTRAIT_H) if portrait else (LANDSCAPE_W, LANDSCAPE_H)
-        canvas = (fw + pan_px, fh) if portrait else (fw, fh + pan_px)
-        base_png = work / f"{i}.png"
-        _render_card("", "", base_png, bg_image_bytes=bg_bytes, portrait=portrait,
-                     canvas=canvas, scrim=False)
         head_png = work / f"head_{i}.png"
         _render_headline_png(caption, head_png, portrait=portrait)
         # 헤드라인·문장 자막을 zoompan 위에 오버레이(줌과 무관하게 고정).
         spans = _spans_from_durations(seg_durs, gaps)
         scene_local_cues.append([(st, en, sentences[k]) for k, (st, en) in enumerate(spans)])
-        # 입력: 0=배경, 1=오디오, 2=헤드라인, 3=스크림, 4+=자막 조각.
-        inputs = ["-loop", "1", "-i", str(base_png), "-i", str(audio),
+        # 장면 안에서 그림을 더 바꿀 때 쓸 추가 이미지. 이 장면 길이로 실제로 나눌 수 있는 컷 수만큼만 만든다
+        # (짧은 장면에 쓰지도 않을 그림을 만들면 무료 한도와 검수 호출만 쓴다). 못 만든 것은 빼고 남은 것만 쓴다.
+        starts = [st for st, _ in spans]
+        extra_bgs: list[bytes] = []
+        extra_ids: list[int] = []   # 각 추가 그림이 몇 번째 추가 프롬프트의 것인지(1부터) — 파일 이름에 쓴다
+        if shots_max > 1 and image_fetcher:
+            extra_prompts = [p for p in (scene.get("extra_image_prompts") or []) if p][: shots_max - 1]
+            usable = len(_shot_frames(starts, dur, 1 + len(extra_prompts))) - 1
+            for idx, extra in enumerate(extra_prompts[:usable], start=1):
+                images_total += 1
+                try:
+                    got = image_fetcher(extra)
+                except Exception:  # noqa: BLE001
+                    got = None
+                if got is None:
+                    images_missing += 1
+                else:
+                    extra_bgs.append(got)
+                    extra_ids.append(idx)
+        if bg_bytes is None and extra_bgs:
+            # 첫 그림만 실패했으면 다음 그림을 앞으로 당긴다(단색 화면보다 낫다)
+            bg_bytes = extra_bgs.pop(0)
+            extra_ids.pop(0)
+        # 지난 렌더가 남긴 추가 컷 배경은 지운다 — 대본이 바뀐 뒤에도 남아 있으면 재렌더가 엉뚱한 그림을 다시 쓴다.
+        for stale in work.glob(f"{i}_s*.png"):
+            stale.unlink(missing_ok=True)
+        # 컷마다 배경 한 장. 컷이 하나면(기본) 장면 전체가 그림 한 장이다. 컷 경계는 문장이 시작되는 자리에 둔다.
+        shot_bgs = [bg_bytes, *extra_bgs]
+        shot_frames = _shot_frames(starts, dur, len(shot_bgs))
+        fw, fh = (PORTRAIT_W, PORTRAIT_H) if portrait else (LANDSCAPE_W, LANDSCAPE_H)
+        shot_pngs: list[Path] = []
+        shot_filters: list[str] = []
+        for k, frames_k in enumerate(shot_frames):
+            shot_dur = frames_k / FPS
+            # 커버 크롭이 버리던 여유만큼 캔버스를 키워 그 안에서 패닝한다(확대율은 그대로 → 화질 손실 없음).
+            pan_px = _pan_amplitude(shot_dur, _pan_headroom(_image_size(shot_bgs[k]), portrait)) if motion else 0
+            canvas = (fw + pan_px, fh) if portrait else (fw, fh + pan_px)
+            # 첫 컷은 예전 이름({i}.png) 그대로 — 재렌더가 그 파일을 배경으로 다시 쓴다. 추가 컷은 {i}_s{n}.png,
+            # n 은 '몇 번째 추가 프롬프트의 그림인가'다(쓰인 컷 순번이 아니라) — 앞 그림이 실패해 한 칸씩 당겨져도
+            # 재렌더가 프롬프트와 파일을 제대로 짝짓는다.
+            shot_png = work / (f"{i}.png" if k == 0 else f"{i}_s{extra_ids[k - 1]}.png")
+            _render_card("", "", shot_png, bg_image_bytes=shot_bgs[k], portrait=portrait,
+                         canvas=canvas, scrim=False)
+            shot_pngs.append(shot_png)
+            shot_filters.append(_zoompan_filter(shot_dur, portrait, variant=motion_base + i + k,
+                                                pan_px=pan_px, motion=motion))
+        # 입력: 0=배경(첫 컷), 1=오디오, 2=헤드라인, 3=스크림, 4+=자막 조각, 그 뒤=추가 컷 배경.
+        inputs = ["-loop", "1", "-i", str(shot_pngs[0]), "-i", str(audio),
                   "-loop", "1", "-i", str(head_png), "-loop", "1", "-i", str(scrim_png)]
-        graph = f"[0:v]{_zoompan_filter(dur, portrait, variant=motion_base + i, pan_px=pan_px, motion=motion)}[v0]"
         # 스크림·헤드라인은 화면에 고정(줌·패닝에 끌려다니지 않음). 스크림이 먼저 깔린다.
-        graph += ";[v0][3:v]overlay=0:0[vs];[vs][2:v]overlay=0:0[vh]"
+        graph = ";[v0][3:v]overlay=0:0[vs];[vs][2:v]overlay=0:0[vh]"
         prev = "vh"
         # 화면 자막은 한 줄씩 끊어 띄운다. cue(위에서 만든 SRT·번역 단위)는 문장 그대로 두고
         # 여기서만 쪼갠다 — 번역기에 문장 조각을 넘기면 주어·술어가 잘려 품질이 떨어진다.
@@ -1141,9 +1310,9 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
         for k, (st, en) in enumerate(spans):
             chunks = _wrap_chunks(sentences[k], sub_wrap)
             # 줄이 여럿이면 전환 시점을 그 문장 오디오의 실제 숨에 맞춘다(문장별 조각이 있을 때만).
-            cuts = (_snap_chunk_cuts(seg_audios[k], chunks, seg_durs[k])
-                    if len(chunks) > 1 and k < len(seg_audios) else None)
-            for chunk, (cst, cen) in zip(chunks, _chunk_spans(chunks, st, seg_durs[k], en, cuts)):
+            cuts = (_snap_chunk_cuts(nar.seg_audio[k], chunks, nar.speech[k])
+                    if len(chunks) > 1 and k < len(nar.seg_audio) else None)
+            for chunk, (cst, cen) in zip(chunks, _chunk_spans(chunks, st, nar.speech[k], en, cuts)):
                 sub_png = work / f"sub_{i}_{n}.png"
                 _render_subtitle_png(chunk, sub_png, portrait=portrait)
                 inputs += ["-loop", "1", "-i", str(sub_png)]
@@ -1152,16 +1321,24 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
                           f":enable='between(t,{cst:.3f},{cen:.3f})'[{out}]")
                 prev = out
                 n += 1
+        # 추가 컷 배경은 자막 입력 뒤에 붙인다(앞쪽 입력 번호가 바뀌지 않게).
+        for extra_png in shot_pngs[1:]:
+            inputs += ["-loop", "1", "-i", str(extra_png)]
+        graph = _shots_graph(shot_filters, shot_frames, 4 + n) + graph
         clip = work / f"scene_{i}.mkv"
         graph += ";" + _clip_audio_chain("[1:a]", dur) + "[aout]"
         # 오디오는 PCM 으로 두고 영상·오디오 길이를 dur 로 정확히 맞춘다(-shortest 를 쓰지 않는다). AAC 는
         # 마지막 프레임을 무음으로 채워 클립마다 수십 ms 길어지고, 이어 붙이면 그 여분이 쌓여 소리가 밀린다.
+        # 컷이 여럿이면 영상 프레임 수를 못 박는다. 이어 붙인(concat) 배경은 시간 눈금이 달라, 프레임 수가 3으로 나눠
+        # 2가 남는 장면에서 "-t" 만으로는 한 프레임이 더 나간다(실측: 407프레임 장면 → 408프레임). 오디오는 그대로라
+        # 그 장면마다 영상·자막이 소리보다 1프레임씩 늦어지고, 이어 붙이면 쌓인다(2026-11-29 검토에서 발견).
+        pin_frames = ["-frames:v", str(sum(shot_frames))] if len(shot_frames) > 1 else []
         _run([
             FFMPEG_BIN, "-y", *inputs,
             "-filter_complex", graph,
             "-map", f"[{prev}]", "-map", "[aout]",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(FPS), *_x264_q(portrait), "-t", f"{dur:.6f}",
-            "-c:a", "pcm_s16le", str(clip),
+            *pin_frames, "-c:a", "pcm_s16le", str(clip),
         ])
         clips.append(clip)
 
@@ -1210,7 +1387,9 @@ def _match_voice(pcm: bytes, rate: int, af: str, work: Path, tag: str) -> bytes:
 
 
 def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
-                        tts_stats: dict[str, Any]) -> "list[dict[str, Any] | None] | None":
+                        tts_stats: dict[str, Any], *, natural: "bool | None" = None,
+                        min_pause: "float | None" = None, match: "bool | None" = None,
+                        request: "dict[str, Any] | None" = None) -> "list[dict[str, Any] | None] | None":
     """장면 내레이션을 Gemini 로 합성해 장면별·문장별 WAV 조각으로 나눠 둔다.
 
     목소리는 요청마다 미세하게 달라지므로(화자 이름만 고정되고 소리는 매번 새로 생성된다) 연속한 장면을 묶어
@@ -1219,7 +1398,14 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
     묶음 오디오의 숨에서 문장 경계를 되찾아 장면별로 나눈다(gemini_tts.split_chunk — 문장 조각의 말빠르기가
     주변과 맞는지로 고른다). 장면 사이는 빈 줄로 넘겨 모델이 문단 호흡을 둔다. 말빠르기가 주변과 크게 다른
     조각이 있는 장면만 따로 다시 합성하고, 그래도 안 되면 장면 통째로 쓴다.
-    상한 초과가 예상되거나 합성이 실패하면 None(영상 전체를 무료 음성으로) — 이유는 tts_stats 에."""
+    상한 초과가 예상되거나 합성이 실패하면 None(영상 전체를 무료 음성으로) — 이유는 tts_stats 에.
+
+    natural(None 이면 NATURAL_PACING)이면 문장 조각으로 자르지 않는다 — 묶음 오디오를 장면 경계에서만 나누고
+    장면 안은 모델이 낸 호흡 그대로 둔다(gemini_tts.split_scenes). 문장 경계는 자막 시점("cuts")으로만 넘긴다.
+    min_pause·match·request(synthesize_scene 에 그대로 넘길 요청 형식 인자)는 비교 도구가 조건을 바꿔 들을 때만 준다."""
+    natural = NATURAL_PACING if natural is None else natural
+    min_pause = NATURAL_MIN_PAUSE if min_pause is None else min_pause
+    match = gemini_tts.MATCH_ENABLED if match is None else match
     texts: list[str] = []
     weights: list[list[int]] = []
     for sc in scenes:
@@ -1248,9 +1434,17 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
         raw[i] = ([whole[0] if whole else pcm], rate, True)
         tts_stats["split_fallback_scenes"] = tts_stats.get("split_fallback_scenes", 0) + 1
 
+    cuts_by_scene: "dict[int, list[tuple[float, float]]]" = {}   # 자연 호흡 방식 — 장면 오디오 안의 문장 사이 숨
+
+    def save_natural(i: int, pcm: bytes, rate: int, cuts: "list[tuple[float, float]] | None") -> None:
+        if cuts is not None and len(cuts) == len(weights[i]) - 1:
+            pcm, cuts = gemini_tts.stretch_pauses(pcm, rate, cuts, min_pause)
+            cuts_by_scene[i] = cuts
+        raw[i] = ([pcm], rate, True)
+
     def synth(grp: list[int]) -> tuple[bytes, int]:
         nonlocal requests_made
-        pcm, rate = gemini_tts.synthesize_scene("\n\n".join(texts[i] for i in grp), voice)
+        pcm, rate = gemini_tts.synthesize_scene("\n\n".join(texts[i] for i in grp), voice, **(request or {}))
         requests_made += 1
         # 응답 원본을 남긴다 — 모델의 자연 숨 길이·장면별 목소리를 나중에 요청 없이 다시 잴 수 있게(작업 폴더라 곧 지워진다)
         try:
@@ -1262,6 +1456,20 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
     try:
         for grp in chunks:
             pcm, rate = synth(grp)
+            if natural:
+                scene_parts = gemini_tts.split_scenes(pcm, rate, [weights[i] for i in grp], align)
+                for i, part in zip(grp, scene_parts or [None] * len(grp)):
+                    if part is not None:
+                        save_natural(i, part[0], rate, part[1])
+                        continue
+                    # 이 장면의 경계를 믿을 수 없다(문장 중간에서 장면이 갈릴 수 있다) — 그 장면만 다시 합성해
+                    # 통째로 쓴다. 한 장면짜리 오디오는 앞뒤 끝이 곧 장면 경계라 잘못 자를 일이 없다.
+                    tts_stats["rechunked_scenes"] = tts_stats.get("rechunked_scenes", 0) + 1
+                    pcm1, rate1 = synth([i])
+                    trimmed = gemini_tts.split_sentences(pcm1, rate1, [sum(weights[i])])
+                    pcm1 = trimmed[0] if trimmed else pcm1
+                    save_natural(i, pcm1, rate1, gemini_tts.sentence_cuts(pcm1, rate1, weights[i]))
+                continue
             parts = gemini_tts.split_chunk(pcm, rate, [weights[i] for i in grp], align)
             if parts is None:
                 # 숨이 문장 수보다 적어 정렬 자체가 안 된다 — 장면마다 다시 합성한다
@@ -1285,13 +1493,18 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
     tts_stats["gemini_requests"] = requests_made
     if align:
         tts_stats["align"] = align
-    if gemini_tts.MATCH_ENABLED:
+    if natural:
+        tts_stats["pacing"] = "natural"
+    if match:
         raw = _match_scenes(raw, weights, work, tts_stats)
     for i, (pieces, rate, whole) in raw.items():
         if whole:
             path = work / f"g{i}.wav"
             gemini_tts.write_wav(pieces[0], rate, path)
             out[i] = {"whole": path, "weights": weights[i]}
+            # 장면 보정(_match_scenes)은 길이를 바꾸지 않으므로 숨 위치는 그대로 맞는다.
+            if i in cuts_by_scene:
+                out[i]["cuts"] = cuts_by_scene[i]
             continue
         paths = []
         for j, piece in enumerate(pieces):
@@ -1492,6 +1705,11 @@ def tts_meta(voice: str, stats: "dict[str, Any]") -> dict[str, Any]:
         meta["sync"] = stats["sync"]
     if stats.get("align"):
         meta["align"] = stats["align"]
+    if gemini:
+        # 어떤 방식으로 만든 영상인지 — 방식(요청 형식·자연 호흡)을 바꾼 경계에서 영상끼리 견줄 수 있게 남긴다.
+        meta["request_format"] = gemini_tts.REQUEST_FORMAT
+        if stats.get("pacing"):
+            meta["pacing"] = str(stats["pacing"])
     return meta
 
 
@@ -1505,10 +1723,9 @@ def make_video(*, topic: str, sources: list[dict[str, Any]], style_samples: list
                                    job_id=job_id, scene_count=scene_count, image_style_kw=image_style_kw,
                                    system_prompt_builder=system_prompt_builder, user_msg_builder=user_msg_builder,
                                    feature="shorts_script" if portrait else "video_script")
-    # 롱폼 첫 장면이 프리후크 규칙(첫 문장에 결과)을 지켰는지 판정하고, 어겼으면 앞 문장만 고친다(fail-open).
-    # 쇼츠는 60초 안에 별도 규칙이라 대상이 아니다. 오탈자 검수보다 먼저 — 새로 쓴 문장도 그 검수를 거치게.
-    if not portrait:
-        meta["hook_check"] = check_hook(scenes, meta, split=_split_sentences, job_id=job_id)
+    # 첫 장면이 훅 규칙을 지켰는지 판정하고, 어겼으면 앞 문장만 고친다(fail-open). 롱폼은 프리후크(첫 문장에
+    # 결과), 쇼츠는 쇼츠 기준(30자 안쪽·질문 훅 허용)으로 본다. 오탈자 검수보다 먼저 — 새로 쓴 문장도 그 검수를 거치게.
+    meta["hook_check"] = check_hook(scenes, meta, split=_split_sentences, job_id=job_id, shorts=portrait)
     # 렌더 전에 오탈자·고유명사 검수(치환만, fail-open). TTS·자막·제목·태그가 모두 이 대본에서
     # 나가므로 여기서 한 번 잡으면 전부 같이 고쳐진다. 결과는 meta 에 남겨 포털에서 볼 수 있게 한다.
     meta["script_review"] = review_script(scenes, meta, job_id=job_id)

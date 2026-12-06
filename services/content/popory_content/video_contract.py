@@ -10,6 +10,9 @@ from popory_content.video_prompt import append_description_cta, ending_cta_scene
 CARD_QUOTE_MAX = 80
 CARD_ITEM_MAX = 20
 CARD_ITEMS_MAX = 4
+# 숫자 카드. value 는 화면 한가운데 가장 큰 글씨라 길면 넘친다(숫자 + 단위). label 은 그 아래 한 줄.
+CARD_STAT_VALUE_MAX = 14
+CARD_STAT_LABEL_MAX = 30
 
 
 def normalize_card(card: Any) -> dict[str, Any] | None:
@@ -25,6 +28,12 @@ def normalize_card(card: Any) -> dict[str, Any] | None:
             return None
         source = str(card.get("source") or "").strip()
         return {"type": "quote", "text": text[:CARD_QUOTE_MAX], "source": source}
+    if kind == "stat":
+        value = str(card.get("value") or "").strip()
+        # 숫자가 하나도 없으면 숫자 카드가 아니다(LLM 이 문장을 넣는 경우) — 버린다.
+        if not value or not any(ch.isdigit() for ch in value) or len(value) > CARD_STAT_VALUE_MAX:
+            return None
+        return {"type": "stat", "value": value, "label": str(card.get("label") or "").strip()[:CARD_STAT_LABEL_MAX]}
     if kind == "keypoints":
         items = card.get("items")
         if not isinstance(items, list):
@@ -35,6 +44,18 @@ def normalize_card(card: Any) -> dict[str, Any] | None:
         return {"type": "keypoints", "title": str(card.get("title") or "").strip()[:CARD_ITEM_MAX],
                 "items": cleaned[:CARD_ITEMS_MAX]}
     return None
+
+
+# 장면 안에서 그림을 더 바꿀 때 쓰는 추가 이미지 프롬프트 수 상한(첫 그림 제외).
+EXTRA_PROMPTS_MAX = 3
+
+
+def normalize_extra_prompts(value: Any) -> list[str]:
+    """장면의 extra_image_prompts 를 문자열 목록으로 정리한다. 모양이 틀리면 빈 목록 — 추가 그림은 있으면 좋은
+    것이지 대본이 아니다(카드와 같은 원칙)."""
+    if not isinstance(value, list):
+        return []
+    return [str(x).strip() for x in value if isinstance(x, str) and x.strip()][:EXTRA_PROMPTS_MAX]
 
 
 def ensure_ending_cta(scenes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -69,6 +90,11 @@ def parse_video(text: str, *, ending_cta: bool = False) -> tuple[list[dict[str, 
             s["card"] = card
         else:
             s.pop("card", None)
+        extras = normalize_extra_prompts(s.get("extra_image_prompts"))
+        if extras:
+            s["extra_image_prompts"] = extras
+        else:
+            s.pop("extra_image_prompts", None)
     if ending_cta:
         scenes = ensure_ending_cta(scenes)
     meta["description"] = append_description_cta(meta.get("description", ""))  # 구독 CTA·브랜딩 결정적 append
