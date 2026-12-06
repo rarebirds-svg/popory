@@ -3,6 +3,7 @@ import base64
 import datetime
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -101,16 +102,102 @@ def _notify_auth_failure() -> None:
         pass
 
 
-def _release(client, job_id: str) -> None:
+def _release(client, job_id: str) -> bool:
     """지금 처리할 수 없는 잡을 즉시 큐로 돌려준다. 실패해도 삼킨다 — 리스(90분)가 뒷받침한다.
 
     돌려주지 않으면 잡이 running 으로 남아 화면에 '생성 중' 으로 보인다. 실제로는 아무도 돌리고
-    있지 않은데 최대 90분 동안 거짓말이 남고, 한도 쿨다운이 이어지면 그보다 더 오래 굳는다."""
+    있지 않은데 최대 90분 동안 거짓말이 남고, 한도 쿨다운이 이어지면 그보다 더 오래 굳는다.
+
+    잡이 더는 running 이 아니면(409 — 이미 회수·완료됨) 돌려줄 것이 없으므로 성공으로 본다.
+    돌려줬거나 돌려줄 필요가 없으면 True, 포털에 닿지 못했으면 False."""
     try:
         client.post(f"/api/content/jobs/{job_id}/release", json=None)
+        return True
+    except PortalError as e:
+        if e.status == 409:
+            return True
+        err = e
     except Exception as e:  # noqa: BLE001 — 되돌리기 실패는 로그만. 리스가 최후 방어선이다
-        append_log(LOGS_DIR, {"worker": "content", "status": "release_failed",
+        err = e
+    append_log(LOGS_DIR, {"worker": "content", "status": "release_failed",
+                          "job": job_id, "error": str(err)[:200]})
+    return False
+
+
+# ── 종료 신호와 고아 잡 ─────────────────────────────────────────────────────────
+# launchctl kickstart -k·재부팅·launchctl bootout 은 워커에 SIGTERM 을 보내고 ExitTimeOut(기본 20초) 뒤 SIGKILL 한다.
+# 예전엔 신호 처리기가 없어 렌더 도중 그대로 죽었고, 집었던 잡은 아무도 돌리지 않는데 running('생성 중')으로 남아
+# 리스(90분)가 끝날 때까지 화면에 거짓말을 했다. 렌더는 최장 ~60분이라 20초 안에 끝낼 수 없으므로 끝내지 않고
+# 큐로 돌려준다(다음 워커가 처음부터 다시 만든다).
+#
+# 두 겹으로 막는다:
+#   1) SIGTERM/SIGINT → WorkerShutdown 을 메인 스레드에 던진다. run_once 가 잡아 잡을 release 하고 다시 던진다.
+#   2) 집은 잡 ID 를 파일(CURRENT_JOB_NAME)에 적어 둔다. SIGKILL·정전·release 실패처럼 1) 이 못 한 경우에는
+#      다음 워커가 시작하면서 그 잡을 release 한다. 이 워커가 집었던 잡만 건드린다 — 다른 running 잡은 모른다.
+CURRENT_JOB_NAME = "current_job.json"
+
+
+class WorkerShutdown(BaseException):
+    """종료 신호. `except Exception` 이 생성 실패로 삼켜 failed 로 회신하지 않도록 BaseException 을 잇는다."""
+
+
+_shutting_down = False
+
+
+def _on_shutdown_signal(signum, frame) -> None:  # noqa: ARG001 — signal 처리기 서명
+    """첫 신호에서만 던진다. 두 번째 신호가 release 회신 도중 끼어들어 정리를 끊지 않게 한다."""
+    global _shutting_down
+    if _shutting_down:
+        return
+    _shutting_down = True
+    raise WorkerShutdown(signal.Signals(signum).name)
+
+
+def install_signal_handlers() -> None:
+    signal.signal(signal.SIGTERM, _on_shutdown_signal)
+    signal.signal(signal.SIGINT, _on_shutdown_signal)
+
+
+def _current_job_file() -> Path:
+    return LOGS_DIR / CURRENT_JOB_NAME
+
+
+def _remember_job(job_id: str) -> None:
+    try:
+        f = _current_job_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"job": job_id, "pid": os.getpid(), "claimed_at": int(time.time())}))
+    except Exception as e:  # noqa: BLE001 — 기록 실패로 생성을 막지 않는다(리스가 뒷받침)
+        append_log(LOGS_DIR, {"worker": "content", "status": "current_job_write_failed",
                               "job": job_id, "error": str(e)[:200]})
+
+
+def _forget_job() -> None:
+    try:
+        _current_job_file().unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def recover_orphaned_job(client) -> str | None:
+    """이전 워커가 집은 채로 죽은 잡을 큐로 돌려준다. 돌려준(또는 이미 정리된) 잡 ID, 없으면 None.
+
+    포털에 닿지 못하면 파일을 남겨 다음 시작 때 다시 시도한다 — 그동안은 리스가 뒷받침한다."""
+    try:
+        job_id = json.loads(_current_job_file().read_text()).get("job")
+    except FileNotFoundError:
+        return None
+    except Exception:  # noqa: BLE001 — 깨진 파일은 지우고 넘어간다
+        _forget_job()
+        return None
+    if not job_id:
+        _forget_job()
+        return None
+    if not _release(client, job_id):
+        return None
+    append_log(LOGS_DIR, {"worker": "content", "status": "orphan_released", "job": job_id})
+    _forget_job()
+    return job_id
 
 
 # 영상 올리기. 한 요청 본문은 Cloudflare 엣지 한도(100MB)를 넘지 못한다 — 이 한도에 맞추느라 롱폼을 1.2Mbps 로 눌러
@@ -152,6 +239,28 @@ def run_once(client) -> bool:
     data = client.post("/api/content/jobs/claim", json=None)
     if not data:
         return False
+    job_id = data["job"]["id"]
+    _remember_job(job_id)
+    try:
+        processed = _run_claimed(client, data)
+    except WorkerShutdown as e:
+        # 종료 신호로 렌더가 끊겼다. 잡을 큐로 돌려주고 종료를 이어 간다. release 에 실패하면 기록을 남겨
+        # 다음 워커가 시작하면서 돌려준다(recover_orphaned_job).
+        released = _release(client, job_id)
+        append_log(LOGS_DIR, {"worker": "content", "status": "shutdown_released" if released else "shutdown_release_failed",
+                              "job": job_id, "signal": str(e)})
+        if released:
+            _forget_job()
+        raise
+    except SystemExit:
+        _forget_job()  # 인증 만료 종료 — 잡은 이미 failed 로 회신했다
+        raise
+    _forget_job()
+    return processed
+
+
+def _run_claimed(client, data: dict) -> bool:
+    """집은 잡 하나를 끝까지 처리하고 회신한다. 실패는 failed 로, 사용량 한도는 release 로 돌려준다."""
     job = data["job"]
     sources = data.get("sources", [])
     samples = data.get("style_samples", [])
@@ -990,8 +1099,20 @@ def run_cycle(client) -> bool:
 
 
 def main() -> None:
+    install_signal_handlers()
     client = _build_client()
     append_log(LOGS_DIR, {"worker": "content", "status": "start"})
+    try:
+        _serve(client)
+    except WorkerShutdown as e:
+        # 처리 중이던 잡은 run_once 가 이미 큐로 돌려줬다. 정상 종료(0)로 끝내 launchd 가 실패로 세지 않게 한다.
+        append_log(LOGS_DIR, {"worker": "content", "status": "shutdown", "signal": str(e)})
+        sys.exit(0)
+
+
+def _serve(client) -> None:
+    # 이전 워커가 잡을 쥔 채 죽었으면(SIGKILL·정전) 먼저 돌려준다 — 리스 90분을 기다리지 않는다.
+    recover_orphaned_job(client)
     # 하트비트는 별도 데몬 스레드가 보낸다 — 생성 잡이 메인 루프를 오래 잡고 있어도 online 유지.
     threading.Thread(target=heartbeat_loop, args=(client, threading.Event()), daemon=True).start()
     idle_sleep = POLL_INTERVAL_SECONDS
