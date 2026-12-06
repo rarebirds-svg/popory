@@ -1843,3 +1843,57 @@ def test_render_video_does_not_generate_images_a_short_scene_cannot_use(monkeypa
     monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 8.0)                 # 8초 이상 컷으로는 둘까지만 나눌 수 있다
     _, missing, total, _ = video.render_video(scenes, job_id="shots_short", image_fetcher=lambda p: asked.append(p) or b"IMG")
     assert asked == ["p0", "p1"] and (missing, total) == (0, 2)         # 쓰지 못할 셋째 그림은 만들지 않는다
+
+
+def test_plan_extra_shots_keeps_video_budget_longest_scenes_first():
+    from popory_content import video
+    scenes = [{"narration": "가" * 10, "extra_image_prompts": ["a", "b"]},
+              {"narration": "가" * 50, "extra_image_prompts": ["a", "b"]},
+              {"narration": "가" * 30, "extra_image_prompts": ["a"]},
+              {"narration": "가" * 99}]
+    # 장면당 상한(첫 장 포함 3)만 걸리면 원하는 만큼 준다. 추가 프롬프트가 없는 장면은 0
+    assert video.plan_extra_shots(scenes, per_scene_max=3, total_max=99) == [2, 2, 1, 0]
+    # 예산이 모자라면 긴 장면부터 한 장씩 돌아가며 준다
+    assert video.plan_extra_shots(scenes, per_scene_max=3, total_max=3) == [1, 1, 1, 0]
+    assert video.plan_extra_shots(scenes, per_scene_max=3, total_max=2) == [0, 1, 1, 0]
+    assert video.plan_extra_shots(scenes, per_scene_max=3, total_max=4) == [1, 2, 1, 0]
+    assert video.plan_extra_shots(scenes, per_scene_max=3, total_max=0) == [0, 0, 0, 0]
+    assert video.plan_extra_shots(scenes, per_scene_max=2, total_max=99) == [1, 1, 1, 0]
+
+
+def test_render_video_caps_extra_images_per_video(monkeypatch, tmp_path):
+    from popory_content import video
+    _render_stub(monkeypatch, tmp_path, video)
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(video, "_master_audio", lambda src, out, bgm, scale=None: None)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    monkeypatch.setattr(video, "VIDEO_EXTRA_SHOTS_MAX", 1)
+    monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 1.0)
+    monkeypatch.setattr(video, "_pan_headroom", lambda size, portrait=False: 0)
+    _capture_runs(monkeypatch, video)
+    asked = []
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다. 셋입니다. 넷입니다.", "image_prompt": "q0",
+               "extra_image_prompts": ["q1", "q2"]},
+              {"caption": "b", "narration": "하나. 둘.", "image_prompt": "p0", "extra_image_prompts": ["p1"]},
+              {"caption": "c", "narration": "끝.", "image_prompt": "r0"}]
+    _, missing, total, _ = video.render_video(scenes, job_id="shots_budget",
+                                              image_fetcher=lambda p: asked.append(p) or b"IMG")
+    assert asked == ["q0", "q1", "p0", "r0"]                            # 영상 전체 예산 1장 — 장면 상한(2장)보다 먼저 걸린다
+    assert (missing, total) == (0, 4)
+
+
+def test_render_video_draws_extra_images_with_extra_fetcher(monkeypatch, tmp_path):
+    from popory_content import video
+    _render_stub(monkeypatch, tmp_path, video)
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(video, "_master_audio", lambda src, out, bgm, scale=None: None)
+    monkeypatch.setattr(video, "SCENE_SHOTS_MAX", 3)
+    monkeypatch.setattr(video, "SHOT_MIN_SECONDS", 1.0)
+    monkeypatch.setattr(video, "_pan_headroom", lambda size, portrait=False: 0)
+    _capture_runs(monkeypatch, video)
+    main_asked, extra_asked = [], []
+    scenes = [{"caption": "a", "narration": "하나입니다. 둘입니다. 셋입니다. 넷입니다.", "image_prompt": "p0",
+               "extra_image_prompts": ["p1", "p2"]}]
+    video.render_video(scenes, job_id="shots_light", image_fetcher=lambda p: main_asked.append(p) or b"IMG",
+                       extra_image_fetcher=lambda p: extra_asked.append(p) or b"IMG")
+    assert main_asked == ["p0"] and extra_asked == ["p1", "p2"]        # 추가 컷은 가벼운 검수 경로로 그린다
