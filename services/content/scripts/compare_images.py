@@ -1,7 +1,8 @@
 # 이미지 모델 비교 — 같은 프롬프트를 현행(Cloudflare klein-4b)·로컬·상위 모델로 만들어 한 화면에서 본다.
 #
-# 영상에 들어가는 조건 그대로 비교한다: 인물 정책 접미사(apply_people_policy)를 붙인 프롬프트, 포맷별 치수
-# (롱폼 3:2 · 쇼츠 2:3 · 캐러셀 1:1). 후보마다 장당 어림 단가와 걸린 시간을 같이 적는다.
+# 영상에 들어가는 조건 그대로 비교한다: 화풍 지시(image_look — 실사 스타일의 시네마틱·고대비 룩)와 인물 정책 접미사
+# (apply_people_policy)를 붙인 프롬프트, 포맷별 치수(롱폼 3:2 · 쇼츠 2:3 · 캐러셀 1:1). 후보마다 장당 어림 단가와
+# 걸린 시간을 같이 적는다. --look both 면 후보마다 화풍 지시 없음/있음 두 열을 만들어 그 효과만 따로 본다.
 #
 # 실행: services/content 에서
 #   source secrets/env.sh && .venv/bin/python scripts/compare_images.py
@@ -12,6 +13,7 @@
 #   .venv/bin/python scripts/compare_images.py --extra "유튜브=~/Downloads/yt"   # 다른 곳에서 만든 이미지 폴더
 #                                                                              (파일 이름 순서 = 프롬프트 순서)
 #   .venv/bin/python scripts/compare_images.py --prompts my_prompts.txt       # 한 줄에 프롬프트 하나(영어)
+#   .venv/bin/python scripts/compare_images.py --candidates cf:klein-4b --look both   # 화풍 지시 없음/있음 나란히
 #
 # 후보 표기: cf:klein-4b · cf:schnell(현행 무료, 포털 키 필요) · local(맥미니 imagegen) ·
 #           gemini:모델[@1K|2K] · openai:모델[@low|medium|high] · fal:owner/app
@@ -34,6 +36,7 @@ from PIL import Image
 
 from popory_content import image_providers as ip
 from popory_content import worker
+from popory_content.image_look import apply_look
 from popory_content.image_review import apply_people_policy
 from popory_content.jwt_signer import KeyMaterial, sign_for_portal
 from popory_content.portal_client import PortalClient
@@ -169,7 +172,7 @@ def build_index(prompts: list[str], columns: list[dict], failures: list[dict], s
         ".tag{display:none}body.blind .who{display:none}body.blind .tag{display:inline}"
         "table.f{table-layout:auto}button{font-size:1rem;padding:.4rem .9rem;margin:.6rem 0}</style>"
         "<h1>포포리 이미지 모델 비교</h1>"
-        f"<p>화면 비율: <b>{esc(shape)}</b>. 영상에 들어가는 조건 그대로다(인물 정책 접미사 포함). "
+        f"<p>화면 비율: <b>{esc(shape)}</b>. 영상에 들어가는 조건 그대로다(화풍 지시·인물 정책 접미사 포함). "
         "그림을 누르면 원본 크기로 열린다. 손·얼굴·글자 뭉개짐, 질감, 조명을 원본에서 볼 것.</p>"
         "<button id=blind>이름 가리고 보기</button>"
         f"<table id=t><tr>{head}</tr>{rows}</table>{fail_html}"
@@ -181,14 +184,26 @@ def build_index(prompts: list[str], columns: list[dict], failures: list[dict], s
     (out_dir / "index.html").write_text(page, encoding="utf-8")
 
 
-def run(prompts: list[str], candidates: list[str], extras: list[str], shape: str, out_dir: Path) -> tuple[int, int]:
-    """(만든 장수, 실패 후보 수)."""
+def final_prompt(prompt: str, with_look: bool) -> str:
+    """워커(_safe_image)가 모델에 보내는 것과 같은 프롬프트. 화풍 지시는 실사(photo) 것을 쓴다."""
+    if with_look:
+        prompt = apply_look(prompt, "photo", max_len=worker.CF_PROMPT_MAX - worker.LOOK_HEADROOM)
+    return apply_people_policy(prompt)
+
+
+def run(prompts: list[str], candidates: list[str], extras: list[str], shape: str, out_dir: Path,
+        look: str = "on") -> tuple[int, int]:
+    """(만든 장수, 실패 후보 수). look: on(영상과 같게 화풍 지시를 붙임) · off(예전 그대로) · both(두 열로 나란히)."""
     columns: list[dict] = []
     failures: list[dict] = []
     made = 0
-    for ci, spec in enumerate(candidates, start=1):
+    variants = [(spec, with_look) for spec in candidates
+                for with_look in ((False, True) if look == "both" else (look != "off",))]
+    for ci, (spec, with_look) in enumerate(variants, start=1):
         name, cost = describe(spec, shape)
-        print(f"[{ci}/{len(candidates)}] {name}")
+        if look == "both":
+            name += " · 화풍 지시 " + ("있음" if with_look else "없음")
+        print(f"[{ci}/{len(variants)}] {name}")
         try:
             gen = make_generator(spec, shape)
         except Skip as e:
@@ -200,7 +215,7 @@ def run(prompts: list[str], candidates: list[str], extras: list[str], shape: str
         for k, prompt in enumerate(prompts, start=1):
             t0 = time.monotonic()
             try:
-                data = gen(apply_people_policy(prompt))
+                data = gen(final_prompt(prompt, with_look))
                 full, thumb, size = save_image(data, out_dir, f"c{ci}_p{k}")
             except Exception as e:  # noqa: BLE001 — 한 장 실패가 나머지를 막지 않게 한다
                 col["cells"].append({"error": str(e)[:300]})
@@ -244,6 +259,8 @@ def main() -> None:
     ap.add_argument("--shape", choices=sorted(ip.SHAPES), default="landscape", help="화면 비율(기본 landscape=롱폼)")
     ap.add_argument("--limit", type=int, help="앞에서부터 프롬프트 몇 개만")
     ap.add_argument("--prompts", help="프롬프트 파일(한 줄에 하나, 영어)")
+    ap.add_argument("--look", choices=("on", "off", "both"), default="on",
+                    help="화풍 지시(image_look): on=영상과 같게 붙임(기본) · off=붙이지 않음 · both=없음/있음 두 열")
     ap.add_argument("--extra", action="append", metavar="이름=폴더",
                     help="다른 곳에서 만든 이미지 폴더를 나란히 넣는다(파일 이름 순서 = 프롬프트 순서, 여러 번 가능)")
     args = ap.parse_args()
@@ -260,14 +277,16 @@ def main() -> None:
     candidates = ([c.strip() for c in args.candidates.split(",") if c.strip()] if args.candidates
                   else list(DEFAULT_CANDIDATES))
     paid = [(c, ip.cost_usd(c, args.shape)) for c in candidates if not c.startswith("cf:") and c != "local"]
-    known = sum(cost for _, cost in paid if cost) * len(prompts)
+    per_candidate = 2 if args.look == "both" else 1          # both 는 후보마다 두 번 만든다
+    known = sum(cost for _, cost in paid if cost) * len(prompts) * per_candidate
     unknown = [c for c, cost in paid if cost is None]
-    print(f"포포리 이미지 모델 비교 — 후보 {len(candidates)}개 × 프롬프트 {len(prompts)}개 ({args.shape})")
+    print(f"포포리 이미지 모델 비교 — 후보 {len(candidates)}개 × 프롬프트 {len(prompts)}개 ({args.shape}"
+          f", 화풍 지시 {args.look})")
     print(f"  유료 후보 예상 비용: 약 ${known:.2f}" + (f" + 단가 미확인 {', '.join(unknown)}" if unknown else ""))
 
     out_dir = Path.home() / "Downloads" / "popory_image_ab" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
-    made, failed = run(prompts, candidates, args.extra or [], args.shape, out_dir)
+    made, failed = run(prompts, candidates, args.extra or [], args.shape, out_dir, look=args.look)
     print(f"\n이미지 {made}장 · 만들지 못한 후보 {failed}개")
     print(f"결과: open {out_dir}/index.html")
     if not made:
