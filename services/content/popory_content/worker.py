@@ -3,6 +3,7 @@ import base64
 import datetime
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -37,6 +38,8 @@ from popory_content.instagram_image_render import render_carousel
 from popory_content.instagram_upload import upload_reels, upload_carousel, InstagramUploadError
 from popory_content.facebook_upload import upload_reels as fb_upload_reels
 from popory_content.youtube_playlist import assign_to_playlist
+from popory_content import image_providers
+from popory_content.image_look import apply_look
 from popory_content.image_review import (apply_people_policy, harden_prompt, has_person,
                                           is_unavailable, review_image)
 from popory_content.seo_review import review_blog, review_youtube_post
@@ -278,10 +281,12 @@ def _run_claimed(client, data: dict) -> bool:
         elif platform == "youtube":
             opts = parse_options(job.get("params_json"))
             anchor = StyleAnchor(IMAGE_STYLE_ANCHOR)  # 작업마다 새로 — 톤이 작업 밖으로 새지 않게
+            look = opts["image_style"]  # 장면 배경과 썸네일에 같은 화풍 지시를 붙인다(image_look)
             mp4, scenes, meta, img_missing, img_total, cues = make_video(
                 topic=job["topic"], sources=sources, style_samples=samples, job_id=job_id,
-                image_fetcher=lambda p: _safe_image(client, p, job_id, anchor, "landscape"),
-                extra_image_fetcher=lambda p: _safe_image(client, p, job_id, anchor, "landscape", light=True),
+                image_fetcher=lambda p: _safe_image(client, p, job_id, anchor, "landscape", look=look),
+                extra_image_fetcher=lambda p: _safe_image(client, p, job_id, anchor, "landscape", light=True,
+                                                          look=look),
                 scene_count=SCENE_COUNT[opts["length"]],
                 image_style_kw=STYLE[opts["image_style"]],
                 voice=VOICE[opts["voice"]],
@@ -293,14 +298,15 @@ def _run_claimed(client, data: dict) -> bool:
             _upload_video(client, job_id, mp4)
             _store_subtitles(client, job_id, cues)
             script = "\n\n".join(f"[{s['caption']}]\n{s['narration']}" for s in scenes)
-            _maybe_put_thumbnail(client, job_id, meta, portrait=False, anchor=anchor)
+            _maybe_put_thumbnail(client, job_id, meta, portrait=False, anchor=anchor, look=look)
             _finalize_video(client, job_id, script, meta, img_missing, img_total)
         elif platform == "shorts":
             opts = parse_shorts_options(job.get("params_json"))
             anchor = StyleAnchor(IMAGE_STYLE_ANCHOR)
+            look = opts["image_style"]
             mp4, scenes, meta, img_missing, img_total, cues = make_video(
                 topic=job["topic"], sources=sources, style_samples=samples, job_id=job_id,
-                image_fetcher=lambda p: _safe_image(client, p, job_id, anchor, "portrait"),
+                image_fetcher=lambda p: _safe_image(client, p, job_id, anchor, "portrait", look=look),
                 scene_count=SHORT_SCENE_COUNT[opts["length"]],
                 image_style_kw=STYLE[opts["image_style"]],
                 voice=VOICE[opts["voice"]],
@@ -315,7 +321,7 @@ def _run_claimed(client, data: dict) -> bool:
             _upload_video(client, job_id, mp4)
             _store_subtitles(client, job_id, cues)
             script = "\n\n".join(f"[{s['caption']}]\n{s['narration']}" for s in scenes)
-            _maybe_put_thumbnail(client, job_id, meta, portrait=True, anchor=anchor)
+            _maybe_put_thumbnail(client, job_id, meta, portrait=True, anchor=anchor, look=look)
             _finalize_video(client, job_id, script, meta, img_missing, img_total)
         elif platform == "instagram-image":
             import json as _json
@@ -446,11 +452,12 @@ def _rerender_video(client, job: dict, draft: str | None, portrait: bool) -> Non
         # 일부 장면만 새로 그려야 할 때 남은 배경의 톤을 따르게 한다.
         anchor.adopt(backgrounds[min(backgrounds)])
     shape = "portrait" if portrait else "landscape"
-    fetch = rerender_fetcher(backgrounds, lambda p: _safe_image(client, p, job_id, anchor, shape), extras)
+    look = opts["image_style"]
+    fetch = rerender_fetcher(backgrounds, lambda p: _safe_image(client, p, job_id, anchor, shape, look=look), extras)
     voice = VOICE[opts["voice"]]
     tts_stats: dict = {}
-    extra_fetch = rerender_fetcher(backgrounds, lambda p: _safe_image(client, p, job_id, anchor, shape, light=True),
-                                   extras)
+    extra_fetch = rerender_fetcher(
+        backgrounds, lambda p: _safe_image(client, p, job_id, anchor, shape, light=True, look=look), extras)
     mp4, img_missing, img_total, cues = render_video(scenes, job_id=job_id, image_fetcher=fetch, voice=voice,
                                                      portrait=portrait, tts_stats=tts_stats,
                                                      extra_image_fetcher=extra_fetch)
@@ -556,6 +563,9 @@ ANCHOR_MAX_BYTES = 400 * 1024  # 라우트 상한 512KB 안쪽
 # 명시했다. 명시 없이 이미지만 물리면 모델이 참조를 재현하려 들 수 있다.
 ANCHOR_PROMPT_PREFIX = "Match the color grading, lighting and overall mood of image 0. "
 CF_PROMPT_MAX = 1500  # 라우트 상한. 접두사를 붙여 넘기면 400 이라 그럴 땐 앵커를 포기한다.
+# 화풍 지시(image_look) 뒤에 더 붙는 것들의 자리 — 인물 정책·재생성 힌트(최대 약 290자)와 앵커 접두사(65자).
+# 이만큼 남지 않는 긴 프롬프트에는 화풍 지시를 붙이지 않는다(상한을 넘겨 400 으로 그림이 비는 것보다 낫다).
+LOOK_HEADROOM = 400
 CF_QUOTA_FILE = LOGS_DIR / "cf_quota.json"
 # 포털 readiness 하트비트(생성 가능 여부 페이지용).
 HEARTBEAT_PATH = "/api/content/worker-heartbeat"
@@ -567,6 +577,32 @@ IMAGEGEN_HEALTH_URL = IMAGEGEN_URL.replace("/generate", "/health")
 TTS_REPORT_EVERY = int(os.environ.get("POPORY_TTS_REPORT_EVERY", "120"))
 # 스냅샷을 실은 보고가 거부되면 이 박자 뒤에 다시 시도한다(매 박자 재시도하면 같은 요청이 30초마다 실패한다).
 TTS_RETRY_BEATS = int(os.environ.get("POPORY_TTS_RETRY_BEATS", "10"))
+
+
+# 상위 이미지 모델(유료, 선택 스위치 — 기본은 꺼짐). 무료 경로(klein-4b)는 프롬프트를 아무리 다듬어도 구글·오픈AI 의
+# 상위 모델이 내는 질감·조명·구도에는 못 미친다. 이 값을 넣으면 영상·쇼츠의 장면 배경과 썸네일을 그 모델로 먼저
+# 만들고, 실패하거나 하루 상한을 넘으면 예전 무료 경로로 물러난다(영상은 끊기지 않는다). 캐러셀은 대상이 아니다.
+#   POPORY_IMAGE_PROVIDER=gemini:gemini-nano-banana-2.1     (표기는 image_providers.py 머리말, 키는 GEMINI_API_KEY)
+# 먼저 scripts/compare_images.py 로 눈으로 비교한 뒤 켠다. **Gemini 모델은 TTS 와 같은 선불 크레딧을 쓴다** —
+# 크레딧이 바닥나면 음성까지 예비 음성으로 떨어지므로(2026-11 사고) 하루 장수 상한으로 지출을 묶는다.
+IMAGE_PROVIDER = os.environ.get("POPORY_IMAGE_PROVIDER", "").strip()
+
+
+def _env_count(name: str, default: int, lo: int, hi: int) -> int:
+    """정수 환경변수를 [lo, hi] 로. 빈 값·숫자가 아닌 값은 기본값 — 오타로 워커가 뜨지 못하면 안 된다."""
+    try:
+        value = int(float((os.environ.get(name) or "").strip() or default))
+    except ValueError:
+        value = default
+    return max(lo, min(hi, value))
+
+
+# 하루(UTC)에 상위 모델로 만드는 그림 수 상한. 10분 영상 한 편이 장면 17장 안팎 + 썸네일 + 재생성이라 기본 60 이면
+# 롱폼 두세 편이다(Nano Banana 2.1 1K 장당 $0.034 기준 하루 최대 약 $2). 넘으면 그날은 무료 경로로 만든다.
+IMAGE_PROVIDER_DAILY_MAX = _env_count("POPORY_IMAGE_PROVIDER_DAILY_MAX", 60, 0, 2000)
+IMAGE_PROVIDER_FILE = LOGS_DIR / "image_provider.json"
+IMAGE_PROVIDER_SHAPES = ("landscape", "portrait")   # 영상·쇼츠만. 캐러셀(square)·치수 없는 호출은 무료 경로 그대로
+_PROVIDER_STATUS = re.compile(r"→ (\d{3})\b")
 
 
 def _verify_image(data: bytes) -> None:
@@ -657,6 +693,57 @@ def heartbeat_loop(client, stop: threading.Event) -> None:
         stop.wait(HEARTBEAT_INTERVAL_SECONDS)
 
 
+def _provider_state() -> dict:
+    """오늘(UTC)의 상위 모델 사용 기록 {"date", "count", "down"}. 날짜가 바뀌었거나 파일이 없으면 새로 시작한다."""
+    try:
+        state = json.loads(IMAGE_PROVIDER_FILE.read_text())
+        if isinstance(state, dict) and state.get("date") == _utc_today():
+            return state
+    except Exception:  # noqa: BLE001 — 파일 없음/깨짐이면 0 에서 시작
+        pass
+    return {"date": _utc_today(), "count": 0}
+
+
+def _save_provider_state(state: dict) -> None:
+    try:
+        IMAGE_PROVIDER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        IMAGE_PROVIDER_FILE.write_text(json.dumps(state))
+    except Exception:  # noqa: BLE001 — 기록 실패가 생성을 막으면 안 된다
+        pass
+
+
+def _try_provider(prompt: str, job_id: str = "?", shape: str | None = None) -> bytes | None:
+    """상위 모델로 1장. 스위치가 꺼졌거나, 대상 포맷이 아니거나, 오늘 상한·차단에 걸렸거나, 실패하면 None(→무료 경로).
+
+    키 없음·인증·결제(401·402·403) 실패는 다시 불러도 같으므로 그날은 접는다 — 장면마다 헛호출을 되풀이하지 않는다.
+    그 밖의 실패(일시 오류·거절)는 그 장만 무료 경로로 보내고 다음 장에서 다시 시도한다."""
+    if not IMAGE_PROVIDER or shape not in IMAGE_PROVIDER_SHAPES:
+        return None
+    state = _provider_state()
+    if state.get("down") or int(state.get("count") or 0) >= IMAGE_PROVIDER_DAILY_MAX:
+        return None
+    try:
+        img = image_providers.generate(IMAGE_PROVIDER, prompt, shape)
+        _verify_image(img)
+    except Exception as e:  # noqa: BLE001
+        msg = str(e)
+        status = _PROVIDER_STATUS.search(msg)
+        fatal = "미설정" in msg or "모르는 종류" in msg or "후보 표기" in msg or (
+            status is not None and status.group(1) in ("401", "402", "403"))
+        if fatal:
+            state["down"] = True
+            _save_provider_state(state)
+        append_log(LOGS_DIR, {"worker": "content", "status": "image_provider_failed", "job": job_id,
+                              "provider": IMAGE_PROVIDER, "down_today": fatal, "error": msg[:200]})
+        return None
+    state["count"] = int(state.get("count") or 0) + 1
+    _save_provider_state(state)
+    if state["count"] == IMAGE_PROVIDER_DAILY_MAX:
+        append_log(LOGS_DIR, {"worker": "content", "status": "image_provider_cap", "job": job_id,
+                              "provider": IMAGE_PROVIDER, "count": state["count"]})
+    return img
+
+
 def _anchor_b64(img: bytes) -> str | None:
     """참조 이미지로 쓸 수 있게 줄여 base64 로 만든다. 실패하면 None — 앵커는 있으면 좋은
     것이지 생성을 막을 이유가 아니다."""
@@ -737,8 +824,12 @@ def _try_cloudflare(client, prompt: str, job_id: str = "?", anchor: "StyleAnchor
 
 def _generate_image(client, prompt: str, job_id: str = "?", anchor: "StyleAnchor | None" = None,
                     shape: str | None = None):
-    """배경 1장 생성(검수 없음). 1순위 CF flux-schnell(무료), 한도 소진·실패 시 로컬 폴백.
+    """배경 1장 생성(검수 없음). 상위 모델 스위치(POPORY_IMAGE_PROVIDER)가 켜져 있으면 그 모델을 먼저 쓰고,
+    아니면(또는 실패하면) 1순위 CF(무료), 한도 소진·실패 시 로컬 폴백.
     깨진 응답은 검증으로 걸러 재시도, 최종 실패만 image_failed 로그+None."""
+    img = _try_provider(prompt, job_id, shape)
+    if img is not None:
+        return img
     if USE_CF_IMAGE and client is not None and not _cf_exhausted_today():
         img = _try_cloudflare(client, prompt, job_id, anchor, shape)
         if img is not None:
@@ -761,7 +852,7 @@ def _generate_image(client, prompt: str, job_id: str = "?", anchor: "StyleAnchor
 
 
 def _safe_image(client, prompt: str, job_id: str = "?", anchor: "StyleAnchor | None" = None,
-                shape: str | None = None, light: bool = False):
+                shape: str | None = None, light: bool = False, look: str | None = None):
     """배경 1장 생성 + 이상 검수. 얼굴·인체 기형이나 눈 이상이 보이면 프롬프트에서 인물
     위험을 단계적으로 낮춰(뒷모습·실루엣 → 인물 제거) 재생성한다.
 
@@ -772,7 +863,11 @@ def _safe_image(client, prompt: str, job_id: str = "?", anchor: "StyleAnchor | N
 
     light=True(장면 안 추가 컷 그림)면 사람이 없는 프롬프트는 검수를 건너뛴다 — 검수는 장당 claude 호출 1회라
     추가 컷 전량에 걸면 영상 하나에 수십 분과 사용량이 더 든다. 인물 정책 접미사(NO_PEOPLE_SUFFIX)가 붙어 기형이
-    나올 인물 자체가 거의 없다. 사람이 나오는 프롬프트는 아래 검수 경로를 그대로 탄다. 앵커도 바꾸지 않는다."""
+    나올 인물 자체가 거의 없다. 사람이 나오는 프롬프트는 아래 검수 경로를 그대로 탄다. 앵커도 바꾸지 않는다.
+
+    look(이미지 스타일 키, 예: "photo")을 주면 썸네일과 같은 화풍 지시를 붙인다(image_look.apply_look) — 영상·쇼츠의
+    장면 배경과 썸네일이 같은 값을 넘겨 같은 룩으로 나온다. 캐러셀처럼 넘기지 않는 호출은 예전 그대로다."""
+    prompt = apply_look(prompt, look, max_len=CF_PROMPT_MAX - LOOK_HEADROOM)
     if light and not has_person(prompt):
         return _generate_image(client, apply_people_policy(prompt), job_id, anchor, shape)
     last_img = None
@@ -804,7 +899,7 @@ def _safe_image(client, prompt: str, job_id: str = "?", anchor: "StyleAnchor | N
 
 
 def _maybe_put_thumbnail(client, job_id: str, meta: dict, portrait: bool,
-                         anchor: "StyleAnchor | None" = None) -> None:
+                         anchor: "StyleAnchor | None" = None, look: str | None = None) -> None:
     """메타에 썸네일 키가 있으면 렌더 후 PUT. 실패는 로그만(영상 흐름 유지).
 
     영상과 같은 앵커를 물린다 — 썸네일만 톤이 다르면 클릭해서 들어온 화면이 딴 영상 같다."""
@@ -813,7 +908,7 @@ def _maybe_put_thumbnail(client, job_id: str, meta: dict, portrait: bool,
         res = render_thumbnail(meta.get("thumbnail_copy"), meta.get("thumbnail_image_prompt"), out,
                                portrait=portrait,
                                image_fetcher=lambda p: _safe_image(
-                                   client, p, job_id, anchor, "portrait" if portrait else "landscape"))
+                                   client, p, job_id, anchor, "portrait" if portrait else "landscape", look=look))
         if res:
             client.put_binary(f"/api/content/jobs/{job_id}/thumbnail", data=res.read_bytes(), content_type="image/jpeg")
             res.unlink(missing_ok=True)

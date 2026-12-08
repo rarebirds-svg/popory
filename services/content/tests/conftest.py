@@ -43,3 +43,12 @@ def _media_tools_ok(monkeypatch):
     도구 고장 경로를 시험하는 테스트는 이 값을 다시 바꾼다."""
     from popory_content import worker
     monkeypatch.setattr(worker, "media_tools_problem", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_paid_image_provider(monkeypatch, tmp_path):
+    """맥미니 env 에 상위 이미지 모델 스위치(POPORY_IMAGE_PROVIDER)가 켜져 있어도 테스트가 유료 API 를 부르지 않게 끈다.
+    이 경로를 시험하는 테스트는 값을 다시 넣고 생성 함수를 가짜로 바꾼다."""
+    from popory_content import worker
+    monkeypatch.setattr(worker, "IMAGE_PROVIDER", "")
+    monkeypatch.setattr(worker, "IMAGE_PROVIDER_FILE", tmp_path / "image_provider.json")

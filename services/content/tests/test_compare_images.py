@@ -79,3 +79,26 @@ def test_hook_clip_shows_cost_and_needs_yes(monkeypatch, tmp_path, capsys):
     assert "약 $0.30" in out and "--yes" in out and called == []    # 6초 × $0.05 — 확인 전에는 만들지 않는다
     assert hc.estimate("veo-3.1-lite-generate-preview", "1080p", 8) == 0.64
     assert hc.estimate("some-new-model", "720p", 6) is None
+
+
+def test_look_both_makes_two_columns_per_candidate(monkeypatch, tmp_path):
+    """--look both: 후보마다 화풍 지시 없음/있음 두 열 — 지시의 효과만 따로 본다."""
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    prompts_seen = []
+    monkeypatch.setattr(ci.ip, "generate", lambda spec, prompt, shape: prompts_seen.append(prompt) or _png())
+    made, failed = ci.run(["An old desk by a window"], ["gemini:gemini-nano-banana-2.1"], [], "landscape",
+                          tmp_path, look="both")
+    assert made == 2 and failed == 0
+    assert ["high contrast" in p for p in prompts_seen] == [False, True]
+    assert all(p.rstrip().endswith("objects and light.") for p in prompts_seen)   # 인물 정책은 둘 다 붙는다
+    page = (tmp_path / "index.html").read_text(encoding="utf-8")
+    assert "화풍 지시 없음" in page and "화풍 지시 있음" in page
+
+
+def test_look_defaults_to_pipeline_condition(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    prompts_seen = []
+    monkeypatch.setattr(ci.ip, "generate", lambda spec, prompt, shape: prompts_seen.append(prompt) or _png())
+    ci.run(["An old desk by a window"], ["gemini:gemini-nano-banana-2.1"], [], "landscape", tmp_path)
+    ci.run(["An old desk by a window"], ["gemini:gemini-nano-banana-2.1"], [], "landscape", tmp_path, look="off")
+    assert ["high contrast" in p for p in prompts_seen] == [True, False]

@@ -13,7 +13,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL.PngImagePlugin import PngInfo
 
 from popory_content.generate import run_claude_cli, model_for
 from popory_content.hook_check import check_hook
@@ -175,11 +176,18 @@ def media_tools_problem() -> "str | None":
     return None
 
 
-def _cover(im: Image.Image, w: int, h: int) -> Image.Image:
-    """이미지를 w×h 를 꽉 채우도록 비율 유지 크롭."""
+def _cover(im: Image.Image, w: int, h: int, sharpen: bool = False) -> Image.Image:
+    """이미지를 w×h 를 꽉 채우도록 비율 유지 크롭.
+
+    sharpen=True(장면 배경)면 **확대될 때만** Lanczos 로 키우고 언샤프 마스크로 가장자리를 되살린다 — 생성 원본
+    (1536×1024)을 1920 폭으로 키우면 썸네일(같은 원본을 1280 으로 줄임)보다 눈에 띄게 흐리다(BG_SHARPEN 주석)."""
     scale = max(w / im.width, h / im.height)
     nw, nh = int(im.width * scale), int(im.height * scale)
-    im = im.resize((nw, nh))
+    if sharpen and scale > 1.0 and BG_SHARPEN > 0:
+        im = im.resize((nw, nh), Image.LANCZOS)
+        im = im.filter(ImageFilter.UnsharpMask(radius=2, percent=BG_SHARPEN, threshold=2))
+    else:
+        im = im.resize((nw, nh))
     left, top = (nw - w) // 2, (nh - h) // 2
     return im.crop((left, top, left + w, top + h))
 
@@ -228,14 +236,19 @@ def _render_card(title: str, subtitle: str, out_png: Path, bg_image_bytes: bytes
     scrim=False면 하단 그라데이션을 굽지 않는다 — 패닝 시엔 _render_scrim_png로 화면에 고정한다."""
     w, h = canvas or ((PORTRAIT_W, PORTRAIT_H) if portrait else (LANDSCAPE_W, LANDSCAPE_H))
     img = None
+    has_bg = False
     if bg_image_bytes:
         try:
-            bg = Image.open(BytesIO(bg_image_bytes)).convert("RGB")
-            img = _cover(bg, w, h)
+            src = Image.open(BytesIO(bg_image_bytes))
+            # 재렌더는 예전 렌더가 남긴 이 PNG 를 배경으로 다시 넣는다 — 이미 선명화한 그림을 또 선명화하면 가장자리에
+            # 밝은 띠가 생기므로 표시가 있으면 건너뛴다.
+            img = _cover(src.convert("RGB"), w, h, sharpen=_BG_DONE_TAG not in src.info)
+            has_bg = True
             if scrim:
                 _scrim_bottom(img, w, h)
         except Exception:  # noqa: BLE001 — 깨진 이미지 바이트는 단색 폴백(작업 전체 크래시 방지)
             img = None
+            has_bg = False
     if img is None:
         img = Image.new("RGB", (w, h), BG)
     d = ImageDraw.Draw(img)
@@ -254,7 +267,10 @@ def _render_card(title: str, subtitle: str, out_png: Path, bg_image_bytes: bytes
     d.multiline_text((80, 70), t, font=title_font, fill=HEAD_COLOR, anchor="la", align="left", spacing=10)
     s = "\n".join(textwrap.wrap(subtitle, width=sub_wrap)) or " "
     d.multiline_text((w / 2, sub_y), s, font=sub_font, fill=(255, 255, 255), anchor="ma", align="center", spacing=14)
-    img.save(out_png)
+    info = PngInfo()
+    if has_bg:
+        info.add_text(_BG_DONE_TAG, "1")
+    img.save(out_png, pnginfo=info)
 
 
 def _logo_circle(size: int) -> Image.Image | None:
@@ -539,6 +555,17 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
     except ValueError:
         return default
     return max(lo, min(hi, value))
+
+
+# 장면 배경을 확대한 뒤 거는 선명화 강도(언샤프 마스크 percent, 0 = 끔). 생성 원본은 롱폼 1536×1024·쇼츠 1024×1536 이라
+# 화면(1920 폭 / 1920 높이)에 맞추려면 1.25배 넘게 키워야 하고, 줌·인코딩을 거치면 더 무뎌진다. 같은 원본을 줄여 쓰는
+# 썸네일보다 장면이 흐려 보이는 큰 이유다. 실측(2026-12, 합성 시험 그림을 실제 줌·패닝 필터와 포맷별 인코딩에 넣어
+# 뽑은 한 프레임의 라플라시안 분산 — 클수록 선명): 롱폼 52 → 116, 쇼츠 61 → 139 (같은 원본을 줄인 썸네일은 216).
+# 70 부터는 어두운 윤곽선 옆에 밝은 띠가 보이기 시작해 50 으로 뒀다. 실제 생성 그림으로 본 값은 아니니 과해 보이면
+# 낮추고, 끄려면 0. 확대하지 않는 그림(원본이 화면보다 큼)과 썸네일에는 걸지 않는다.
+BG_SHARPEN = _env_int("POPORY_BG_SHARPEN", 50, 0, 150)
+# _render_card 가 남긴 배경 PNG 에 다는 표시 — 재렌더가 그 파일을 다시 넣을 때 선명화를 두 번 하지 않게 한다.
+_BG_DONE_TAG = "popory_bg_done"
 
 
 def _gaps_for(sentences: list[str], gap: float = SENTENCE_GAP,

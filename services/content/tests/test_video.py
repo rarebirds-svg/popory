@@ -1897,3 +1897,60 @@ def test_render_video_draws_extra_images_with_extra_fetcher(monkeypatch, tmp_pat
     video.render_video(scenes, job_id="shots_light", image_fetcher=lambda p: main_asked.append(p) or b"IMG",
                        extra_image_fetcher=lambda p: extra_asked.append(p) or b"IMG")
     assert main_asked == ["p0"] and extra_asked == ["p1", "p2"]        # 추가 컷은 가벼운 검수 경로로 그린다
+
+
+# --- 장면 배경 확대 선명화(BG_SHARPEN) ---
+
+def _edge_image(w: int, h: int) -> "_Image.Image":
+    """왼쪽 절반은 어둡고 오른쪽 절반은 밝은 그림 — 가장자리 선명도를 재기 좋다."""
+    im = _Image.new("RGB", (w, h), (40, 40, 40))
+    im.paste((210, 210, 210), (w // 2, 0, w, h))
+    return im
+
+
+def _overshoot(im: "_Image.Image") -> int:
+    """가장자리 근처에서 원래 밝기 범위(40~210)를 벗어난 정도. 언샤프 마스크가 걸리면 0보다 크다."""
+    lo, hi = im.convert("L").getextrema()
+    return max(0, 40 - lo) + max(0, hi - 210)
+
+
+def test_cover_sharpens_only_when_upscaling():
+    small = _edge_image(1536, 1024)
+    plain = _video._cover(small, 1920, 1280)
+    sharp = _video._cover(small, 1920, 1280, sharpen=True)
+    assert sharp.size == plain.size == (1920, 1280)
+    assert _overshoot(sharp) > _overshoot(plain)          # 확대할 때는 가장자리를 되살린다
+    big = _edge_image(2400, 1600)
+    assert _video._cover(big, 1920, 1280, sharpen=True).tobytes() == _video._cover(big, 1920, 1280).tobytes()
+
+
+def test_cover_sharpen_off_switch(monkeypatch):
+    monkeypatch.setattr(_video, "BG_SHARPEN", 0)
+    small = _edge_image(1536, 1024)
+    assert _video._cover(small, 1920, 1280, sharpen=True).tobytes() == _video._cover(small, 1920, 1280).tobytes()
+
+
+def test_thumbnail_and_default_cover_are_not_sharpened(monkeypatch):
+    """썸네일·로고는 예전 그대로다 — sharpen 을 켠 호출(장면 배경)만 달라진다."""
+    small = _edge_image(640, 360)
+    before = _video._cover(small, 1280, 720).tobytes()
+    monkeypatch.setattr(_video, "BG_SHARPEN", 150)
+    assert _video._cover(small, 1280, 720).tobytes() == before          # 강도를 바꿔도 기본 호출은 그대로
+    assert _video._cover(small, 1280, 720, sharpen=True).tobytes() != before
+
+
+def test_render_card_does_not_sharpen_reused_background_twice(tmp_path, monkeypatch):
+    """재렌더는 예전 렌더가 남긴 배경 PNG 를 다시 넣는다. 이미 선명화한 그림에 또 걸면 밝은 띠가 생긴다."""
+    from PIL import ImageFont as _ImageFont
+    default_font = _ImageFont.load_default()      # 맥 한글 폰트가 없는 환경에서도 돌게 — 글자는 이 시험의 대상이 아니다
+    monkeypatch.setattr(_video.ImageFont, "truetype", lambda *a, **k: default_font)
+    buf = io.BytesIO()
+    _edge_image(1536, 1024).save(buf, format="PNG")
+    first = tmp_path / "0.png"
+    _render_card("", "", first, bg_image_bytes=buf.getvalue(), canvas=(1920, 1180), scrim=False)
+    saved = _Image.open(first)
+    assert _video._BG_DONE_TAG in saved.info
+    again = tmp_path / "again.png"
+    _render_card("", "", again, bg_image_bytes=first.read_bytes(), canvas=(1920, 1280), scrim=False)
+    expected = _video._cover(saved.convert("RGB"), 1920, 1280)     # 선명화 없이 크기만 다시 맞춘 것
+    assert _Image.open(again).convert("RGB").tobytes() == expected.tobytes()
