@@ -19,6 +19,7 @@ from popory_content.generate import (generate, GenerateError, generate_youtube_p
                                      set_model_overrides, model_for, is_usage_limit,
                                      usage_limited)
 from popory_content.video_prompt import build_shorts_system_prompt, build_shorts_user_message
+from popory_content.youtube_rules import attach_chapters
 from popory_content.video import make_video, media_tools_problem, VideoError, render_thumbnail, render_video, tts_meta, TMP
 from popory_content.rerender import (parse_script, load_backgrounds, load_extra_backgrounds, build_scenes,
                                      scene_records, image_fetcher as rerender_fetcher)
@@ -462,6 +463,9 @@ def _rerender_video(client, job: dict, draft: str | None, portrait: bool) -> Non
                                                      portrait=portrait, tts_stats=tts_stats,
                                                      extra_image_fetcher=extra_fetch)
     meta["tts"] = tts_meta(voice, tts_stats)
+    if not portrait:
+        # 렌더를 새로 하면 장면 시각이 바뀐다 — 설명란 챕터를 새 시각으로 갈아 끼운다.
+        meta = attach_chapters(meta, scenes, tts_stats)
     meta["scenes"] = scene_records(scenes)
     meta["rerender"] = {"at": int(time.time()), "reused_backgrounds": len(backgrounds),
                         "scenes": len(scenes)}
