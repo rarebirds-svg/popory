@@ -150,3 +150,65 @@ describe("중복 방지", () => {
     expect(candidates.map((r) => r.title)).toEqual(["데미안"]);
   });
 });
+
+// 예약 → 만들기 → 생성 요청 흐름을 '입구'까지 재현한다. 워커 claim 은 부르지 않으므로
+// 실제 생성·업로드·발행은 일어나지 않는다.
+describe("예약 컨텐츠 생성 흐름(입구까지)", () => {
+  it("내일 예약 → 주제·작업 생성(idle) → 예약 연결 → 시작하면 queued, 발행 요청은 없다", async () => {
+    const ck = await userCookie();
+    const tomorrow = "2026-12-16";
+    const { id: scheduleId } = await (await post(ck, {
+      category_id: "c1", scheduled_date: tomorrow, title: "원씽 - 게리 켈러", platforms: ["naver-blog", "youtube", "shorts"],
+    })).json<{ id: string }>();
+
+    // 달력 조회에 내일 날짜로 보인다.
+    const { schedules } = await (await list(ck, "2026-12")).json<{ schedules: { id: string; scheduled_date: string; status: string }[] }>();
+    expect(schedules).toEqual([expect.objectContaining({ id: scheduleId, scheduled_date: tomorrow, status: "planned" })]);
+
+    // 날짜가 되어도 저절로 바뀌는 것은 없다 — 상태는 그대로 planned, 작업도 없다.
+    const before = await env.DB.prepare("SELECT COUNT(*) AS n FROM content_jobs WHERE owner_sub='u1'").first<{ n: number }>();
+    expect(before?.n).toBe(0);
+
+    // '만들기' → 새 콘텐츠 폼 제출과 같은 요청.
+    const tr = await SELF.fetch("https://e.com/api/content/topics", {
+      method: "POST", headers: { cookie: ck, "content-type": "application/json" },
+      body: JSON.stringify({
+        topic: "원씽 - 게리 켈러", category_id: "c1",
+        platforms: [{ platform: "naver-blog" }, { platform: "youtube", options: { length: "10" } }, { platform: "shorts", options: { length: "60", upload_targets: ["youtube"] } }],
+      }),
+    });
+    expect(tr.status).toBe(201);
+    const { topic_id, job_ids } = await tr.json<{ topic_id: string; job_ids: string[] }>();
+    expect(job_ids).toHaveLength(3);
+
+    // 폼이 생성 직후 보내는 예약 연결.
+    const pr = await SELF.fetch(`https://e.com/api/content/schedules/${scheduleId}`, {
+      method: "PATCH", headers: { cookie: ck, "content-type": "application/json" },
+      body: JSON.stringify({ status: "created", topic_id }),
+    });
+    expect(pr.status).toBe(204);
+    const sched = await env.DB.prepare("SELECT status, topic_id FROM content_schedules WHERE id=?").bind(scheduleId).first();
+    expect(sched).toEqual({ status: "created", topic_id });
+
+    // 만들어진 작업은 idle(대기) — 생성·업로드·발행 어느 것도 요청되지 않은 상태.
+    const jobs = await env.DB.prepare(
+      "SELECT platform, status, publish_status, youtube_status, category_id FROM content_jobs WHERE topic_id=? ORDER BY platform",
+    ).bind(topic_id).all<{ platform: string; status: string; publish_status: string | null; youtube_status: string | null; category_id: string }>();
+    expect(jobs.results.map((j) => j.platform)).toEqual(["naver-blog", "shorts", "youtube"]);
+    for (const j of jobs.results) {
+      expect(j.status).toBe("idle");
+      expect(j.publish_status).toBeNull();
+      expect(j.youtube_status).toBeNull();
+      expect(j.category_id).toBe("c1");
+    }
+
+    // 주제 화면의 '시작' → queued. 워커가 가져가기 전 단계(입구)이며, 발행 요청은 여전히 없다.
+    const st = await SELF.fetch(`https://e.com/api/content/jobs/${job_ids[0]}/start`, { method: "POST", headers: { cookie: ck } });
+    expect(st.status).toBe(200);
+    const started = await env.DB.prepare("SELECT status, publish_status, youtube_status FROM content_jobs WHERE id=?").bind(job_ids[0]).first();
+    expect(started).toEqual({ status: "queued", publish_status: null, youtube_status: null });
+
+    // 같은 주제는 이제 다시 예약할 수 없다.
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2026-12-20", title: "원씽" })).status).toBe(409);
+  });
+});
