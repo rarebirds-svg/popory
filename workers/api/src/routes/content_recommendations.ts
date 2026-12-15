@@ -31,7 +31,7 @@ function parseLine(line: string): RecommendationItem | null {
 
 // 제목 정규화 키. 저자 제거 → 괄호내용 제거 → NFKC·소문자 → 공백·문장부호 제거.
 // "부의 추월 차선"·"부의 추월차선(MJ 드마코)" 같은 표기 변형을 같은 키로 묶어 근접중복을 잡는다.
-function normTitle(raw: string): string {
+export function normTitle(raw: string): string {
   const parsed = parseLine(raw);
   const t = parsed ? parsed.title : raw.trim();
   return t.replace(/\([^)]*\)/g, "").normalize("NFKC").toLowerCase().replace(/[\s\-_:·,.'"!?~]/g, "");

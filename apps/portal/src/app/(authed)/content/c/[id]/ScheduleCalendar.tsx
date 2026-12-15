@@ -1,6 +1,6 @@
 'use client';
 // [예약 컨텐츠] 탭 — 카테고리별로 한 달치 컨텐츠 계획을 달력에 잡아 둔다.
-// 날짜를 누르고 제목·유형을 넣어 예약하고, 그날이 되면 '만들기'로 새 콘텐츠 폼을 미리 채워 연다.
+// 날짜를 누르고 주제(직접 입력 또는 추천 목록에서 클릭)·유형을 골라 예약하고, 그날이 되면 '만들기'로 새 콘텐츠 폼을 미리 채워 연다.
 // 폼에서 생성을 요청하면 그 예약은 '생성됨'으로 바뀌고 만들어진 주제로 이어진다.
 import { useMemo, useState } from "react";
 import Link from "next/link";
@@ -16,12 +16,12 @@ export interface ScheduleRow {
   topic_id: string | null;
 }
 
-const PLATFORMS: { key: string; label: string }[] = [
-  { key: "naver-blog", label: "블로그" },
-  { key: "youtube", label: "유튜브" },
-  { key: "shorts", label: "쇼츠" },
-  { key: "instagram-image", label: "카드뉴스" },
-  { key: "youtube-post", label: "유튜브 게시물" },
+const PLATFORMS: { key: string; label: string; desc: string }[] = [
+  { key: "naver-blog", label: "블로그", desc: "네이버 블로그 글" },
+  { key: "youtube", label: "유튜브", desc: "롱폼 영상" },
+  { key: "shorts", label: "쇼츠", desc: "유튜브·인스타·페이스북" },
+  { key: "instagram-image", label: "카드뉴스", desc: "인스타 캐러셀" },
+  { key: "youtube-post", label: "유튜브 게시물", desc: "오늘의 한 문장" },
 ];
 const PLATFORM_LABEL = Object.fromEntries(PLATFORMS.map((p) => [p.key, p.label]));
 const DEFAULT_PLATFORMS = ["naver-blog", "youtube", "shorts"];
@@ -40,12 +40,12 @@ function dayLabel(date: string): string {
   return `${m}월 ${d}일 (${WEEKDAYS[wd]})`;
 }
 
-export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, today, suggestions }: {
+export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, today, suggestions: initialSuggestions }: {
   categoryId: string;
   initialMonth: string;
   initialSchedules: ScheduleRow[];
   today: string;
-  suggestions: string[];
+  suggestions: { title: string; author: string | null }[];
 }) {
   const [month, setMonth] = useState(initialMonth);
   const [schedules, setSchedules] = useState<ScheduleRow[]>(initialSchedules);
@@ -57,6 +57,9 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
   const [title, setTitle] = useState("");
   const [platforms, setPlatforms] = useState<string[]>(DEFAULT_PLATFORMS);
   const [note, setNote] = useState("");
+  const [query, setQuery] = useState("");
+  // 이미 예약했거나 등록한 주제는 서버가 빼고 준다. 예약·삭제·건너뜀 뒤에는 다시 받아 맞춘다.
+  const [suggestions, setSuggestions] = useState(initialSuggestions);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
@@ -72,6 +75,12 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
     return map;
   }, [schedules]);
 
+  const filteredSuggestions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return suggestions;
+    return suggestions.filter((r) => r.title.toLowerCase().includes(q) || (r.author ?? "").toLowerCase().includes(q));
+  }, [suggestions, query]);
+
   const cells = useMemo(() => {
     const [y, m] = month.split("-").map(Number) as [number, number];
     const first = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();
@@ -81,6 +90,13 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
     while (out.length % 7 !== 0) out.push(null);
     return out;
   }, [month]);
+
+  async function loadCandidates() {
+    try {
+      const res = await fetch(`${API_BASE}/api/content/schedules/candidates?category_id=${encodeURIComponent(categoryId)}`, { credentials: "include" });
+      if (res.ok) setSuggestions(((await res.json()) as { candidates: { title: string; author: string | null }[] }).candidates);
+    } catch { /* 목록 갱신 실패는 무시 — 서버가 중복 예약은 막는다 */ }
+  }
 
   async function load(target: string) {
     setLoading(true);
@@ -111,6 +127,7 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
       const res = await fetch(`${API_BASE}/api/content/schedules${path}`, {
         credentials: "include", headers: { "content-type": "application/json" }, ...init,
       });
+      if (res.status === 409) { setErr("이미 예약했거나 등록한 컨텐츠예요. 중복 예약은 할 수 없어요."); return false; }
       if (!res.ok) { setErr(`저장하지 못했습니다 (${res.status})`); return false; }
       return true;
     } catch {
@@ -128,16 +145,16 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
       method: "POST",
       body: JSON.stringify({ category_id: categoryId, scheduled_date: selected, title: title.trim(), platforms, note: note.trim() || undefined }),
     });
-    if (ok) { setTitle(""); setNote(""); await load(month); }
+    if (ok) { setTitle(""); setNote(""); setQuery(""); await Promise.all([load(month), loadCandidates()]); }
   }
 
   async function patch(id: string, body: object) {
-    if (await call(`/${id}`, { method: "PATCH", body: JSON.stringify(body) })) await load(month);
+    if (await call(`/${id}`, { method: "PATCH", body: JSON.stringify(body) })) await Promise.all([load(month), loadCandidates()]);
   }
 
   async function remove(id: string) {
     if (!confirm("이 예약을 삭제할까요?")) return;
-    if (await call(`/${id}`, { method: "DELETE" })) await load(month);
+    if (await call(`/${id}`, { method: "DELETE" })) await Promise.all([load(month), loadCandidates()]);
   }
 
   function makeHref(s: ScheduleRow): string {
@@ -205,37 +222,106 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
         })}
       </div>
 
-      {err && <p className="mt-3 text-sm text-red-600">{err}</p>}
+      {/* 선택한 날짜에 예약 추가 — ① 주제(직접 입력 또는 추천 목록에서 고르기) ② 만들 유형 ③ 메모 */}
+      <form onSubmit={add} className="mt-6 space-y-6 rounded-lg border border-popory-border bg-popory-card p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="font-serif text-lg font-semibold text-popory-fg">{dayLabel(selected)} 예약 추가</h3>
+          <span className="text-xs text-popory-muted">날짜는 위 달력에서 바꿀 수 있어요</span>
+        </div>
 
-      {/* 선택한 날짜에 예약 추가 */}
-      <form onSubmit={add} className="mt-5 space-y-3 rounded-md border border-popory-border p-4">
-        <p className="text-sm font-medium text-popory-fg">{dayLabel(selected)}에 예약 추가</p>
-        <input
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          list={`schedule-suggest-${categoryId}`}
-          maxLength={200}
-          placeholder="주제 (예. 원씽 - 게리 켈러)"
-          className={`${INPUT} w-full`}
-        />
-        <datalist id={`schedule-suggest-${categoryId}`}>
-          {suggestions.map((s) => <option key={s} value={s} />)}
-        </datalist>
-        <div className="flex flex-wrap gap-2">
-          {PLATFORMS.map((p) => (
-            <label key={p.key} className={`cursor-pointer rounded-full border px-2.5 py-0.5 text-xs ${platforms.includes(p.key) ? "border-popory-accent text-popory-accent" : "border-popory-border text-popory-muted"}`}>
-              <input type="checkbox" className="sr-only" checked={platforms.includes(p.key)} onChange={() => togglePlatform(p.key)} />
-              {p.label}
-            </label>
-          ))}
+        {/* ① 주제 */}
+        <div>
+          <p className="mb-2 text-sm font-semibold text-popory-fg"><span className="text-popory-accent">1</span> · 주제</p>
+          <input
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            maxLength={200}
+            placeholder="직접 입력하거나 아래 추천 컨텐츠에서 고르세요"
+            className="w-full rounded-md border border-popory-border bg-white px-3 py-2.5 text-base text-popory-fg"
+          />
+          {suggestions.length > 0 && (
+            <div className="mt-3 rounded-md border border-popory-border bg-white">
+              <div className="flex items-center gap-3 border-b border-popory-border px-3 py-2">
+                <span className="text-xs font-semibold text-popory-muted">추천 컨텐츠 {suggestions.length} <span className="font-normal">· 예약·등록한 것은 빠져요</span></span>
+                {suggestions.length > 6 && (
+                  <input
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder="제목·저자 검색"
+                    className="ml-auto w-40 rounded-md border border-popory-border px-2 py-1 text-xs text-popory-fg"
+                  />
+                )}
+              </div>
+              <ul className="max-h-80 divide-y divide-popory-border overflow-y-auto">
+                {filteredSuggestions.length === 0 && <li className="px-3 py-4 text-sm text-popory-muted">검색 결과가 없습니다.</li>}
+                {filteredSuggestions.map((r) => {
+                  const value = r.author ? `${r.title} - ${r.author}` : r.title;
+                  const picked = title.trim() === value;
+                  return (
+                    <li key={value}>
+                      <button
+                        type="button"
+                        onClick={() => setTitle(picked ? "" : value)}
+                        aria-pressed={picked}
+                        className={`flex w-full items-center gap-3 px-3 py-3 text-left transition-colors ${picked ? "bg-popory-accent-soft" : "hover:bg-popory-card"}`}
+                      >
+                        <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[11px] ${picked ? "border-popory-accent bg-popory-accent text-white" : "border-popory-border text-transparent"}`}>✓</span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[15px] font-medium leading-snug text-popory-fg">{r.title}</span>
+                          {r.author && <span className="block truncate text-xs text-popory-muted">{r.author}</span>}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
         </div>
-        <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} placeholder="메모 (선택)" className={`${INPUT} w-full`} />
-        <div className="flex justify-end">
-          <button type="submit" disabled={busy || !title.trim()} className="rounded-md bg-popory-accent px-4 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50">예약</button>
+
+        {/* ② 만들 컨텐츠 */}
+        <div>
+          <p className="mb-2 text-sm font-semibold text-popory-fg"><span className="text-popory-accent">2</span> · 만들 컨텐츠 <span className="font-normal text-popory-muted">({platforms.length}개 선택)</span></p>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            {PLATFORMS.map((p) => {
+              const on = platforms.includes(p.key);
+              return (
+                <button
+                  key={p.key}
+                  type="button"
+                  onClick={() => togglePlatform(p.key)}
+                  aria-pressed={on}
+                  className={`flex items-start gap-2 rounded-md border px-3 py-2.5 text-left transition-colors ${on ? "border-popory-accent bg-popory-accent-soft" : "border-popory-border bg-white hover:border-popory-muted"}`}
+                >
+                  <span className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border text-[10px] ${on ? "border-popory-accent bg-popory-accent text-white" : "border-popory-border text-transparent"}`}>✓</span>
+                  <span>
+                    <span className="block text-sm font-medium text-popory-fg">{p.label}</span>
+                    <span className="block text-[11px] leading-tight text-popory-muted">{p.desc}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </div>
+
+        {/* ③ 메모 */}
+        <div>
+          <p className="mb-2 text-sm font-semibold text-popory-fg"><span className="text-popory-accent">3</span> · 메모 <span className="font-normal text-popory-muted">(선택)</span></p>
+          <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} placeholder="예. 연말 특집으로" className="w-full rounded-md border border-popory-border bg-white px-3 py-2 text-sm text-popory-fg" />
+        </div>
+
+        {err && <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{err}</p>}
+        <button
+          type="submit"
+          disabled={busy || !title.trim() || platforms.length === 0}
+          className="w-full rounded-md bg-popory-accent px-4 py-3 text-sm font-semibold text-white hover:opacity-90 disabled:opacity-40"
+        >
+          {!title.trim() ? "주제를 입력하거나 골라 주세요" : platforms.length === 0 ? "만들 컨텐츠를 하나 이상 골라 주세요" : `${dayLabel(selected)}에 예약하기`}
+        </button>
       </form>
 
       {/* 이 달의 예약 목록 */}
+      {err && <p className="mt-4 text-sm text-red-600">{err}</p>}
       {listDates.length === 0 ? (
         <p className="mt-5 text-sm text-popory-muted">이 달에 예약된 컨텐츠가 없습니다. 달력에서 날짜를 골라 추가해 보세요.</p>
       ) : (
