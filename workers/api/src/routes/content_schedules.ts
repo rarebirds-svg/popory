@@ -3,7 +3,7 @@
 import { Hono } from "hono";
 import type { Env } from "../types";
 import { requireAuth, type AppVars } from "../middleware/session";
-import type { ServiceVars } from "../middleware/service_auth";
+import { requireService, type ServiceVars } from "../middleware/service_auth";
 import { ScheduleCreateSchema, SchedulePatchSchema } from "@popory/types";
 import { normTitle } from "./content_recommendations";
 
@@ -74,6 +74,24 @@ export function mountContentSchedules(app: Hono<HonoEnv>) {
     ]);
     const candidates = recs.results.filter((r) => !taken.has(normTitle(r.title)));
     return c.json({ candidates });
+  });
+
+  // 매일 자동 생성 루틴(auto_create)이 오늘 예약을 먼저 집도록 — 그날의 planned 예약을 등록순으로.
+  app.get("/api/content/schedules/service-due", requireService, async (c) => {
+    const svc = c.get("service")!;
+    if (svc.area !== "content-worker") return c.text("forbidden", 403);
+    const ownerSub = c.req.query("owner_sub");
+    const slug = c.req.query("category_slug");
+    const date = c.req.query("date") ?? "";
+    if (!ownerSub || !slug) return c.text("owner_sub, category_slug required", 400);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return c.text("date must be YYYY-MM-DD", 400);
+    const { results } = await c.env.DB.prepare(
+      `SELECT s.id, s.scheduled_date, s.title, s.platforms, s.note
+       FROM content_schedules s JOIN content_categories c ON c.id = s.category_id
+       WHERE s.owner_sub=? AND c.slug=? AND s.scheduled_date=? AND s.status='planned'
+       ORDER BY s.created_at ASC`,
+    ).bind(ownerSub, slug, date).all<{ id: string; scheduled_date: string; title: string; platforms: string; note: string | null }>();
+    return c.json({ schedules: results.map((r) => ({ ...r, platforms: parsePlatforms(r.platforms) })) });
   });
 
   app.post("/api/content/schedules", async (c) => {

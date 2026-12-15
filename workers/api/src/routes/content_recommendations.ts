@@ -146,10 +146,17 @@ export function mountContentRecommendations(app: Hono<HonoEnv>) {
     if (!ownerSub) return c.text("owner_sub required", 400);
     const limitRaw = Number(c.req.query("limit") ?? "50");
     const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(1, Math.floor(limitRaw)), 200) : 50;
-    const { results } = await c.env.DB.prepare(
-      `SELECT id, title, author, recommender, status, note, created_at, updated_at
-       FROM content_recommendations WHERE owner_sub=? AND status='pending' ORDER BY created_at ASC LIMIT ?`,
-    ).bind(ownerSub, limit).all();
+    // 다른 날짜로 예약해 둔(planned) 주제는 매일 루틴이 미리 써 버리지 않도록 뺀다.
+    // 빠지는 만큼 모자라지 않게 넉넉히 읽은 뒤 limit 으로 자른다.
+    const [recs, sched] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT id, title, author, recommender, status, note, created_at, updated_at
+         FROM content_recommendations WHERE owner_sub=? AND status='pending' ORDER BY created_at ASC LIMIT ?`,
+      ).bind(ownerSub, limit + 200).all<{ title: string }>(),
+      c.env.DB.prepare("SELECT title FROM content_schedules WHERE owner_sub=? AND status='planned'").bind(ownerSub).all<{ title: string }>(),
+    ]);
+    const reserved = new Set(sched.results.map((r) => normTitle(r.title)));
+    const results = recs.results.filter((r) => !reserved.has(normTitle(r.title))).slice(0, limit);
     return c.json({ recommendations: results });
   });
 

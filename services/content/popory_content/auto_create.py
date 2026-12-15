@@ -1,7 +1,10 @@
-# 매일 recommend 대기열에서 주제를 골라 1주제·3플랫폼 묶음 잡을 큐잉하는 스케줄러.
+# 매일 주제 1건을 골라 플랫폼 묶음 잡을 큐잉하는 스케줄러.
+# 순서: ① 포털 [예약 컨텐츠]에 오늘(KST) 날짜로 잡힌 예약 → ② 없으면 recommend 대기열(다른 날 예약분 제외).
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from popory_content.generate import GenerateError
 from popory_content.jwt_signer import KeyMaterial, sign_for_portal
@@ -29,6 +32,30 @@ def _client() -> PortalClient:
 PENDING_SCAN = int(os.environ.get("POPORY_PENDING_SCAN", "20"))
 
 
+CATEGORY_SLUG = "book-review"
+DEFAULT_PLATFORMS = ["naver-blog", "youtube", "shorts", "youtube-post"]
+KST = ZoneInfo("Asia/Seoul")
+
+
+def today_kst() -> str:
+    return datetime.now(KST).strftime("%Y-%m-%d")
+
+
+def _due_schedules(client: PortalClient, owner_sub: str, date: str) -> list[dict]:
+    """포털 [예약 컨텐츠]에 그날로 잡힌 planned 예약(등록순)."""
+    data = client.get(f"/api/content/schedules/service-due?owner_sub={owner_sub}&category_slug={CATEGORY_SLUG}&date={date}")
+    return data.get("schedules", []) or []
+
+
+def split_title_author(raw: str) -> tuple[str, str | None]:
+    """예약 제목 '제목 - 저자' 를 나눈다(마지막 ' - ' 기준, 추천 파서와 같은 규칙)."""
+    t = (raw or "").strip()
+    idx = t.rfind(" - ")
+    if idx == -1:
+        return t, None
+    return t[:idx].strip(), (t[idx + 3:].strip() or None)
+
+
 def _pending(client: PortalClient, owner_sub: str) -> list[dict]:
     """대기 중인 추천을 오래된 순으로 조회한다(포털의 [추천 컨텐츠] 목록 그대로)."""
     data = client.get(f"/api/content/recommendations/service?owner_sub={owner_sub}&limit={PENDING_SCAN}")
@@ -53,7 +80,7 @@ def _recommend_now(client: PortalClient, owner_sub: str) -> dict:
     return client.post("/api/content/recommendations/service-bulk", json={
         "owner_sub": owner_sub,
         "items": items,
-        "category_slug": "book-review",
+        "category_slug": CATEGORY_SLUG,
     })
 
 
@@ -83,6 +110,41 @@ def run() -> int:
         append_log(LOGS_DIR, {"cli": "auto_create", "status": "init_fail", "error": str(e)})
         return 2
 
+    # ① 오늘 날짜 예약이 있으면 그걸 만든다(사용자가 달력에 잡아 둔 순서가 대기열보다 우선).
+    date = today_kst()
+    try:
+        due = _due_schedules(client, owner_sub, date)
+    except PortalError as e:
+        # 예약 조회 실패로 하루를 통째로 거르지는 않는다 — 기록만 남기고 대기열로 진행.
+        append_log(LOGS_DIR, {"cli": "auto_create", "status": "schedule_fetch_fail", "date": date, "error": str(e)})
+        due = []
+    if due:
+        sch = due[0]
+        raw_title, raw_author = split_title_author(sch["title"])
+        title = normalize_names(raw_title)
+        author = normalize_names(raw_author or "") or None
+        topic = topic_with_author(title, author)
+        platforms = [p for p in (sch.get("platforms") or []) if p] or DEFAULT_PLATFORMS
+        try:
+            out = client.post("/api/content/topics/service-create", json={
+                "owner_sub": owner_sub,
+                "topic": topic,
+                "author": author,
+                "category_slug": CATEGORY_SLUG,
+                "platforms": [{"platform": p} for p in platforms],
+                "schedule_id": sch["id"],
+            })
+        except PortalError as e:
+            append_log(LOGS_DIR, {"cli": "auto_create", "status": "create_fail", "source": "schedule",
+                                  "schedule_id": sch["id"], "topic": topic, "error": str(e)})
+            return 0
+        append_log(LOGS_DIR, {"cli": "auto_create", "status": "ok", "source": "schedule", "date": date,
+                              "schedule_id": sch["id"], "topic": topic, "platforms": platforms,
+                              "topic_id": out.get("topic_id"), "job_ids": out.get("job_ids"),
+                              "more_due": len(due) - 1})
+        return 0
+
+    # ② 예약이 없으면 기존대로 추천 대기열(포털이 다른 날 예약분은 빼고 준다).
     try:
         recs = _pending(client, owner_sub)
     except PortalError as e:
@@ -115,8 +177,8 @@ def run() -> int:
             "owner_sub": owner_sub,
             "topic": topic,
             "author": author,
-            "category_slug": "book-review",
-            "platforms": [{"platform": "naver-blog"}, {"platform": "youtube"}, {"platform": "shorts"}, {"platform": "youtube-post"}],
+            "category_slug": CATEGORY_SLUG,
+            "platforms": [{"platform": p} for p in DEFAULT_PLATFORMS],
             "recommendation_id": rec["id"],
         })
     except PortalError as e:

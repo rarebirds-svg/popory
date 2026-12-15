@@ -96,5 +96,7 @@ export const TopicServiceCreateSchema = z.object({
   category_slug: z.string().max(80).optional(),
   platforms: z.array(TopicPlatformSchema).min(1).max(5),
   recommendation_id: z.string().max(64).optional(),
+  // 예약 컨텐츠에서 만든 주제면 그 예약을 created 로 연결한다.
+  schedule_id: z.string().max(64).optional(),
 });
 export type TopicServiceCreate = z.infer<typeof TopicServiceCreateSchema>;

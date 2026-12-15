@@ -2,7 +2,7 @@
 import { env, SELF } from "cloudflare:test";
 import { describe, it, expect, beforeEach } from "vitest";
 import { ensureActiveKey } from "../db/signing_keys";
-import { signSession } from "@popory/auth";
+import { signSession, signAreaToken } from "@popory/auth";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv extends Env {}
@@ -14,6 +14,11 @@ async function userCookie(sub = "u1", email = "u1@e.com") {
   const k = await ensureActiveKey(env.DB);
   const t = await signSession({ privateJwk: k.privateJwk, kid: k.kid, claims: { sub, email, role: "member" } });
   return `popory_session=${t}`;
+}
+
+async function serviceToken(area = "content-worker") {
+  const k = await ensureActiveKey(env.DB);
+  return signAreaToken({ privateJwk: k.privateJwk, kid: k.kid, claims: { sub: "services-content", email: "svc@e.com", area, aud: "popory-portal" } });
 }
 
 async function post(ck: string, body: unknown) {
@@ -148,5 +153,51 @@ describe("중복 방지", () => {
     const res = await SELF.fetch("https://e.com/api/content/schedules/candidates?category_id=c1", { headers: { cookie: ck } });
     const { candidates } = await res.json<{ candidates: { title: string }[] }>();
     expect(candidates.map((r) => r.title)).toEqual(["데미안"]);
+  });
+});
+
+// 매일 책 리뷰 자동 생성 루틴(services/content auto_create)이 예약을 따르게 하는 서비스 경로.
+describe("매일 루틴용 서비스 경로", () => {
+  it("service-due 는 그날의 planned 예약만, 카테고리 slug 로 거른다", async () => {
+    const ck = await userCookie();
+    await post(ck, { category_id: "c1", scheduled_date: "2026-12-16", title: "레버리지 - 롭 무어", platforms: ["naver-blog", "youtube"] });
+    await post(ck, { category_id: "c1", scheduled_date: "2026-12-17", title: "하마터면 열심히 살 뻔했다 - 하완" });
+    const tok = await serviceToken();
+    const res = await SELF.fetch("https://e.com/api/content/schedules/service-due?owner_sub=u1&category_slug=book&date=2026-12-16", { headers: { authorization: `Bearer ${tok}` } });
+    expect(res.status).toBe(200);
+    const { schedules } = await res.json<{ schedules: { title: string; platforms: string[] }[] }>();
+    expect(schedules).toEqual([expect.objectContaining({ title: "레버리지 - 롭 무어", platforms: ["naver-blog", "youtube"] })]);
+
+    const other = await SELF.fetch("https://e.com/api/content/schedules/service-due?owner_sub=u1&category_slug=nope&date=2026-12-16", { headers: { authorization: `Bearer ${tok}` } });
+    expect((await other.json<{ schedules: unknown[] }>()).schedules).toEqual([]);
+
+    const wrongArea = await SELF.fetch("https://e.com/api/content/schedules/service-due?owner_sub=u1&category_slug=book&date=2026-12-16", { headers: { authorization: `Bearer ${await serviceToken("content-recommend")}` } });
+    expect(wrongArea.status).toBe(403);
+    expect((await SELF.fetch("https://e.com/api/content/schedules/service-due?owner_sub=u1&category_slug=book&date=2026-12-16")).status).toBe(401);
+  });
+
+  it("service-create 에 schedule_id 를 주면 예약이 created 로 연결되고 같은 추천은 used 가 된다", async () => {
+    const ck = await userCookie();
+    const { id } = await (await post(ck, { category_id: "c1", scheduled_date: "2026-12-16", title: "레버리지 - 롭 무어" })).json<{ id: string }>();
+    await env.DB.prepare("INSERT INTO content_recommendations (id,owner_sub,title,author,recommender,status,created_at,updated_at,category_id) VALUES ('r1','u1','레버리지','롭 무어','시스템','pending',1,1,'c1')").run();
+    const res = await SELF.fetch("https://e.com/api/content/topics/service-create", {
+      method: "POST", headers: { authorization: `Bearer ${await serviceToken()}`, "content-type": "application/json" },
+      body: JSON.stringify({ owner_sub: "u1", topic: "레버리지 - 롭 무어", author: "롭 무어", category_slug: "book", platforms: [{ platform: "naver-blog" }], schedule_id: id }),
+    });
+    expect(res.status).toBe(201);
+    const { topic_id } = await res.json<{ topic_id: string }>();
+    expect(await env.DB.prepare("SELECT status, topic_id FROM content_schedules WHERE id=?").bind(id).first()).toEqual({ status: "created", topic_id });
+    expect(await env.DB.prepare("SELECT status FROM content_recommendations WHERE id='r1'").first()).toEqual({ status: "used" });
+  });
+
+  it("recommendations/service 는 다른 날로 예약해 둔 주제를 빼고 준다", async () => {
+    const ck = await userCookie();
+    for (const [rid, t, a] of [["r1", "사색", "이문열"], ["r2", "레버리지", "롭 무어"], ["r3", "데미안", null]] as const) {
+      await env.DB.prepare("INSERT INTO content_recommendations (id,owner_sub,title,author,recommender,status,created_at,updated_at,category_id) VALUES (?,?,?,?,'시스템','pending',?,1,'c1')").bind(rid, "u1", t, a, rid === "r1" ? 1 : rid === "r2" ? 2 : 3).run();
+    }
+    await post(ck, { category_id: "c1", scheduled_date: "2026-12-16", title: "레버리지 - 롭 무어" });
+    const res = await SELF.fetch("https://e.com/api/content/recommendations/service?owner_sub=u1", { headers: { authorization: `Bearer ${await serviceToken()}` } });
+    const { recommendations } = await res.json<{ recommendations: { title: string }[] }>();
+    expect(recommendations.map((r) => r.title)).toEqual(["사색", "데미안"]);
   });
 });

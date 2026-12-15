@@ -7,12 +7,26 @@ import { requireService, type ServiceVars } from "../middleware/service_auth";
 import { deleteContentJob } from "../db/content_delete";
 import { withD1Retry } from "../db/d1_retry";
 import { zodDetail } from "../lib/zod_error";
+import { normTitle } from "./content_recommendations";
 
 function ulid(): string {
   return crypto.randomUUID().replace(/-/g, "");
 }
 
 type Vars = AppVars & ServiceVars;
+
+// 예약을 created 로 바꾸고, 같은 주제의 대기 중 추천은 used 로 돌려 다시 뽑히지 않게 한다.
+async function linkScheduleToTopic(db: Env["DB"], ownerSub: string, scheduleId: string, topicId: string, topic: string, now: number) {
+  await db.prepare("UPDATE content_schedules SET status='created', topic_id=?, updated_at=? WHERE id=? AND owner_sub=? AND status='planned'")
+    .bind(topicId, now, scheduleId, ownerSub).run();
+  const key = normTitle(topic);
+  const { results } = await db.prepare("SELECT id, title FROM content_recommendations WHERE owner_sub=? AND status='pending'")
+    .bind(ownerSub).all<{ id: string; title: string }>();
+  const hits = results.filter((r) => normTitle(r.title) === key);
+  if (hits.length) {
+    await db.batch(hits.map((r) => db.prepare("UPDATE content_recommendations SET status='used', updated_at=? WHERE id=?").bind(now, r.id)));
+  }
+}
 
 export function mountContentTopics(app: Hono<{ Bindings: Env; Variables: Vars }>) {
   app.post("/api/content/topics", async (c) => {
@@ -72,7 +86,7 @@ export function mountContentTopics(app: Hono<{ Bindings: Env; Variables: Vars }>
     if (svc.area !== "content-worker") return c.text("forbidden", 403);
     const parsed = TopicServiceCreateSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.text(zodDetail(parsed.error), 400);
-    const { owner_sub, topic, author, category_slug, platforms, recommendation_id } = parsed.data;
+    const { owner_sub, topic, author, category_slug, platforms, recommendation_id, schedule_id } = parsed.data;
     let categoryId: string | null = null;
     if (category_slug) {
       const cat = await c.env.DB.prepare("SELECT id FROM content_categories WHERE owner_sub=? AND slug=?")
@@ -103,6 +117,10 @@ export function mountContentTopics(app: Hono<{ Bindings: Env; Variables: Vars }>
     if (recommendation_id) {
       await c.env.DB.prepare("UPDATE content_recommendations SET status='used', updated_at=? WHERE id=? AND owner_sub=?")
         .bind(now, recommendation_id, owner_sub).run().catch(() => {});
+    }
+    if (schedule_id) {
+      // 예약 → 생성됨 연결(부가 — 실패해도 생성은 이미 끝났다).
+      await linkScheduleToTopic(c.env.DB, owner_sub, schedule_id, topicId, topic, now).catch(() => {});
     }
     return c.json({ topic_id: topicId, job_ids: jobIds }, 201);
   });
