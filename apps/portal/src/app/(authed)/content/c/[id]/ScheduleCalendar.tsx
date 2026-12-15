@@ -237,10 +237,10 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
             onChange={(e) => setTitle(e.target.value)}
             maxLength={200}
             placeholder="직접 입력하거나 아래 추천 컨텐츠에서 고르세요"
-            className="w-full rounded-md border border-popory-border bg-white px-3 py-2.5 text-base text-popory-fg"
+            className="w-full rounded-md border border-popory-border bg-popory-bg px-3 py-2.5 text-base text-popory-fg"
           />
           {suggestions.length > 0 && (
-            <div className="mt-3 rounded-md border border-popory-border bg-white">
+            <div className="mt-3 rounded-md border border-popory-border bg-popory-bg">
               <div className="flex items-center gap-3 border-b border-popory-border px-3 py-2">
                 <span className="text-xs font-semibold text-popory-muted">추천 컨텐츠 {suggestions.length} <span className="font-normal">· 예약·등록한 것은 빠져요</span></span>
                 {suggestions.length > 6 && (
@@ -248,7 +248,7 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     placeholder="제목·저자 검색"
-                    className="ml-auto w-40 rounded-md border border-popory-border px-2 py-1 text-xs text-popory-fg"
+                    className="ml-auto w-40 rounded-md border border-popory-border bg-popory-bg px-2 py-1 text-xs text-popory-fg"
                   />
                 )}
               </div>
@@ -268,7 +268,7 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
                         <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[11px] ${picked ? "border-popory-accent bg-popory-accent text-white" : "border-popory-border text-transparent"}`}>✓</span>
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-[15px] font-medium leading-snug text-popory-fg">{r.title}</span>
-                          {r.author && <span className="block truncate text-xs text-popory-muted">{r.author}</span>}
+                          {r.author && <span className="block truncate text-xs text-popory-fg2">{r.author}</span>}
                         </span>
                       </button>
                     </li>
@@ -291,7 +291,7 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
                   type="button"
                   onClick={() => togglePlatform(p.key)}
                   aria-pressed={on}
-                  className={`flex items-start gap-2 rounded-md border px-3 py-2.5 text-left transition-colors ${on ? "border-popory-accent bg-popory-accent-soft" : "border-popory-border bg-white hover:border-popory-muted"}`}
+                  className={`flex items-start gap-2 rounded-md border px-3 py-2.5 text-left transition-colors ${on ? "border-popory-accent bg-popory-accent-soft" : "border-popory-border bg-popory-bg hover:border-popory-muted"}`}
                 >
                   <span className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border text-[10px] ${on ? "border-popory-accent bg-popory-accent text-white" : "border-popory-border text-transparent"}`}>✓</span>
                   <span>
@@ -307,7 +307,7 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
         {/* ③ 메모 */}
         <div>
           <p className="mb-2 text-sm font-semibold text-popory-fg"><span className="text-popory-accent">3</span> · 메모 <span className="font-normal text-popory-muted">(선택)</span></p>
-          <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} placeholder="예. 연말 특집으로" className="w-full rounded-md border border-popory-border bg-white px-3 py-2 text-sm text-popory-fg" />
+          <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} placeholder="예. 연말 특집으로" className="w-full rounded-md border border-popory-border bg-popory-bg px-3 py-2 text-sm text-popory-fg" />
         </div>
 
         {err && <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{err}</p>}
