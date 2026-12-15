@@ -851,12 +851,19 @@ def test_portrait_subtitle_clears_youtube_ui_band():
     bottom = top + _video.SUB_LINE_H_PORTRAIT
     ui_top = _video.PORTRAIT_H - _video.PORTRAIT_UI_SAFE_BOTTOM
     assert bottom <= ui_top, f"자막 하단 {bottom} 이 UI 안전선 {ui_top} 을 침범한다"
-    assert top > _video.PORTRAIT_H * 0.6, f"자막 상단 {top} 이 너무 높다 — 화면 중앙을 가린다"
+
+
+def test_portrait_subtitle_sits_slightly_below_center():
+    """쇼츠 자막은 화면 중간보다 약간 아래에 둔다 — UI 띠 바로 위(74%)는 너무 아래라 잘 안 보였다
+    (2026-12-15 요청). 중앙(50%)을 가리지 않되 화면 60% 언저리에 오게 한다."""
+    top = _video.PORTRAIT_H - _video.SUB_Y_PORTRAIT
+    center = top + _video.SUB_LINE_H_PORTRAIT / 2
+    assert _video.PORTRAIT_H * 0.55 < center < _video.PORTRAIT_H * 0.65, f"자막 중심 y={center}"
 
 
 def test_portrait_subtitle_stays_inside_scrim():
     """자막은 하단 스크림 그라데이션 안에 있어야 밝은 배경에서도 읽힌다."""
-    scrim_top = _video.PORTRAIT_H - int(_video.PORTRAIT_H * 0.4)
+    scrim_top = _video.PORTRAIT_H - int(_video.PORTRAIT_H * _video.SCRIM_RATIO_PORTRAIT)
     assert _video.PORTRAIT_H - _video.SUB_Y_PORTRAIT > scrim_top
 
 

@@ -205,7 +205,7 @@ def _image_size(bg_bytes: bytes | None) -> tuple[int, int] | None:
 
 def _scrim_bottom(img: Image.Image, w: int = LANDSCAPE_W, h: int = LANDSCAPE_H) -> None:
     """하단 그라데이션 스크림(아래로 갈수록 어두움)으로 캡션 가독성 확보."""
-    grad_h = int(h * 0.4)
+    grad_h = int(h * (SCRIM_RATIO_PORTRAIT if h > w else SCRIM_RATIO_LANDSCAPE))
     grad = Image.new("L", (1, grad_h))
     for y in range(grad_h):
         grad.putpixel((0, y), int(190 * y / grad_h))
@@ -214,12 +214,17 @@ def _scrim_bottom(img: Image.Image, w: int = LANDSCAPE_W, h: int = LANDSCAPE_H) 
     img.paste(black, (0, h - grad_h), grad)
 
 
+# 화면 고정 하단 스크림이 덮는 높이 비율. 쇼츠는 자막을 화면 중간 약간 아래로 올렸으므로(SUB_Y_PORTRAIT)
+# 그 자리까지 그라데이션이 닿도록 더 높게 깐다.
+SCRIM_RATIO_LANDSCAPE, SCRIM_RATIO_PORTRAIT = 0.4, 0.5
+
+
 def _render_scrim_png(out_png: Path, portrait: bool = False) -> None:
     """하단 스크림을 투명 PNG로 렌더(zoompan·crop 뒤 오버레이용).
     배경에 구워두면 패닝할 때 스크림이 배경과 함께 밀려 자막 뒤가 밝아진다 — 화면에 고정해야 한다."""
     w = PORTRAIT_W if portrait else LANDSCAPE_W
     h = PORTRAIT_H if portrait else LANDSCAPE_H
-    grad_h = int(h * 0.4)
+    grad_h = int(h * (SCRIM_RATIO_PORTRAIT if portrait else SCRIM_RATIO_LANDSCAPE))
     img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     band = Image.new("RGBA", (w, grad_h), (0, 0, 0, 255))
     alpha = Image.new("L", (1, grad_h))
@@ -648,11 +653,14 @@ SUB_WRAP_LANDSCAPE, SUB_WRAP_PORTRAIT = 30, 18
 # 세로(쇼츠)는 **YouTube 자체 UI를 피해야 한다.** 프레임 하단 약 20%를 재생기가 제목·채널명·
 # 설명·CTA 로 덮는다. 예전 305 는 그 영역 한복판이라 번인 자막과 YouTube 제목이 겹쳐 둘 다
 # 안 읽혔다(2026-08-22 실제 업로드분에서 확인). 안전 영역 위로 올린다.
+#
+# UI 띠 바로 위(상단 y=1420, 화면 74%)에 두던 것도 여전히 너무 아래라 잘 안 보였다(2026-12-15 요청).
+# 화면 중간보다 약간 아래(상단 y=1140, 화면 약 59%)로 올린다. 헤드라인은 좌상단이라 겹치지 않는다.
 PORTRAIT_UI_SAFE_BOTTOM = 384      # 1920 의 20% — 재생기 UI 가 덮는 하단 띠
 SUB_LINE_H_PORTRAIT = 60           # 46px 폰트 한 줄 높이(외곽선 포함)
-SUB_GAP_PORTRAIT = 56              # UI 띠와 자막 사이 여백
+SUB_TOP_RATIO_PORTRAIT = 0.594     # 자막 블록 상단이 화면 높이에서 차지하는 위치(0=맨 위)
 SUB_Y_LANDSCAPE = 175
-SUB_Y_PORTRAIT = PORTRAIT_UI_SAFE_BOTTOM + SUB_LINE_H_PORTRAIT + SUB_GAP_PORTRAIT  # 500
+SUB_Y_PORTRAIT = PORTRAIT_H - round(PORTRAIT_H * SUB_TOP_RATIO_PORTRAIT)  # 780 → 상단 y=1140
 
 
 # 자막 줄을 어디서 끊을지 — 한국어 의미 단위. 뒤 어절 앞에서 끊을 때의 비용(낮을수록 자연스럽다).
