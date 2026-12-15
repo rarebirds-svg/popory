@@ -5,6 +5,7 @@ import type { Env } from "../types";
 import { requireAuth, type AppVars } from "../middleware/session";
 import type { ServiceVars } from "../middleware/service_auth";
 import { ScheduleCreateSchema, SchedulePatchSchema } from "@popory/types";
+import { normTitle } from "./content_recommendations";
 
 type HonoEnv = { Bindings: Env; Variables: AppVars & ServiceVars };
 
@@ -26,6 +27,19 @@ function parsePlatforms(raw: string): string[] {
   }
 }
 
+// 이미 다룬 주제의 정규화 키 — 건너뛰지 않은 예약 + 등록된 주제·작업(전 카테고리).
+// excludeId 는 PATCH 에서 자기 자신을 빼기 위해 쓴다.
+async function takenTitles(db: Env["DB"], ownerSub: string, excludeId: string | null = null): Promise<Set<string>> {
+  const [sched, topics] = await Promise.all([
+    db.prepare("SELECT title FROM content_schedules WHERE owner_sub=? AND status!='skipped' AND id!=?").bind(ownerSub, excludeId ?? "").all<{ title: string }>(),
+    db.prepare("SELECT topic AS title FROM content_topics WHERE owner_sub=? UNION SELECT topic FROM content_jobs WHERE owner_sub=?").bind(ownerSub, ownerSub).all<{ title: string }>(),
+  ]);
+  const set = new Set<string>();
+  for (const r of sched.results) set.add(normTitle(r.title));
+  for (const r of topics.results) set.add(normTitle(r.title));
+  return set;
+}
+
 const COLS = "id, category_id, scheduled_date, title, platforms, note, status, topic_id, created_at, updated_at";
 
 export function mountContentSchedules(app: Hono<HonoEnv>) {
@@ -45,6 +59,23 @@ export function mountContentSchedules(app: Hono<HonoEnv>) {
     return c.json({ schedules: results.map((r) => ({ ...r, platforms: parsePlatforms(r.platforms) })) });
   });
 
+  // 예약 화면의 추천 목록 — 이 카테고리의 대기 중 추천에서 이미 예약했거나 등록한 주제를 뺀다.
+  app.get("/api/content/schedules/candidates", async (c) => {
+    const denied = requireAuth(c); if (denied) return denied;
+    const u = c.get("user")!;
+    const categoryId = c.req.query("category_id");
+    if (!categoryId) return c.text("category_id required", 400);
+    const [recs, taken] = await Promise.all([
+      c.env.DB.prepare(
+        `SELECT id, title, author FROM content_recommendations
+         WHERE owner_sub=? AND category_id=? AND status='pending' ORDER BY created_at DESC`,
+      ).bind(u.sub, categoryId).all<{ id: string; title: string; author: string | null }>(),
+      takenTitles(c.env.DB, u.sub),
+    ]);
+    const candidates = recs.results.filter((r) => !taken.has(normTitle(r.title)));
+    return c.json({ candidates });
+  });
+
   app.post("/api/content/schedules", async (c) => {
     const denied = requireAuth(c); if (denied) return denied;
     const u = c.get("user")!;
@@ -53,6 +84,7 @@ export function mountContentSchedules(app: Hono<HonoEnv>) {
     const d = parsed.data;
     const cat = await c.env.DB.prepare("SELECT id FROM content_categories WHERE id=? AND owner_sub=?").bind(d.category_id, u.sub).first();
     if (!cat) return c.text("category not found", 404);
+    if ((await takenTitles(c.env.DB, u.sub)).has(normTitle(d.title))) return c.text("duplicate", 409);
     const id = ulid();
     const now = Math.floor(Date.now() / 1000);
     await c.env.DB.prepare(
@@ -69,6 +101,14 @@ export function mountContentSchedules(app: Hono<HonoEnv>) {
     const parsed = SchedulePatchSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.text("bad request", 400);
     const d = parsed.data;
+    // 건너뜀 → 예정으로 되돌리거나 제목을 바꿀 때도 중복을 막는다.
+    if (d.title !== undefined || d.status === "planned") {
+      const row = await c.env.DB.prepare("SELECT title, status FROM content_schedules WHERE id=? AND owner_sub=?").bind(id, u.sub).first<{ title: string; status: string }>();
+      if (!row) return c.text("not found", 404);
+      const nextTitle = d.title ?? row.title;
+      const changing = d.title !== undefined ? normTitle(d.title) !== normTitle(row.title) : row.status === "skipped";
+      if (changing && (await takenTitles(c.env.DB, u.sub, id)).has(normTitle(nextTitle))) return c.text("duplicate", 409);
+    }
     const sets: string[] = [];
     const vals: (string | number | null)[] = [];
     if (d.scheduled_date !== undefined) { sets.push("scheduled_date=?"); vals.push(d.scheduled_date); }

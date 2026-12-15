@@ -30,12 +30,13 @@ export default async function CategoryDetail({ params }: { params: Promise<{ id:
   const cookie = (await headers()).get("cookie") ?? "";
   const today = kstToday();
   const month = today.slice(0, 7);
-  const [catsRes, topicsRes, jobsRes, recsRes, schedRes] = await Promise.all([
+  const [catsRes, topicsRes, jobsRes, recsRes, schedRes, candRes] = await Promise.all([
     fetch(`${API_BASE}/api/content/categories`, { headers: { cookie }, cache: "no-store" }),
     fetch(`${API_BASE}/api/content/topics?category_id=${id}&limit=20&offset=0`, { headers: { cookie }, cache: "no-store" }),
     fetch(`${API_BASE}/api/content/jobs?category_id=${id}&limit=20&offset=0`, { headers: { cookie }, cache: "no-store" }),
     fetch(`${API_BASE}/api/content/recommendations?category_id=${id}`, { headers: { cookie }, cache: "no-store" }),
     fetch(`${API_BASE}/api/content/schedules?category_id=${id}&month=${month}`, { headers: { cookie }, cache: "no-store" }),
+    fetch(`${API_BASE}/api/content/schedules/candidates?category_id=${id}`, { headers: { cookie }, cache: "no-store" }),
   ]);
   const cats = catsRes.ok ? ((await catsRes.json()) as { categories: Category[] }).categories : [];
   const category = cats.find((c) => c.id === id);
@@ -43,6 +44,7 @@ export default async function CategoryDetail({ params }: { params: Promise<{ id:
   const { topics, has_more: topicsHasMore } = topicsRes.ok ? ((await topicsRes.json()) as { topics: TopicRow[]; has_more: boolean }) : { topics: [], has_more: false };
   const { jobs, has_more: jobsHasMore } = jobsRes.ok ? ((await jobsRes.json()) as { jobs: StandaloneJob[]; has_more: boolean }) : { jobs: [], has_more: false };
   const recommendations = recsRes.ok ? ((await recsRes.json()) as { recommendations: Recommendation[] }).recommendations : [];
+  const candidates = candRes.ok ? ((await candRes.json()) as { candidates: { title: string; author: string | null }[] }).candidates : [];
   const schedules = schedRes.ok ? ((await schedRes.json()) as { schedules: ScheduleRow[] }).schedules : [];
 
   return (
@@ -90,7 +92,7 @@ export default async function CategoryDetail({ params }: { params: Promise<{ id:
               initialMonth={month}
               initialSchedules={schedules}
               today={today}
-              suggestions={recommendations.map((r) => (r.author ? `${r.title} - ${r.author}` : r.title))}
+              suggestions={candidates}
             />
           }
         />

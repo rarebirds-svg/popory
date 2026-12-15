@@ -29,6 +29,9 @@ async function list(ck: string, month: string, cat = "c1") {
 
 beforeEach(async () => {
   await env.DB.exec("DELETE FROM content_schedules");
+  await env.DB.exec("DELETE FROM content_recommendations");
+  await env.DB.exec("DELETE FROM content_jobs");
+  await env.DB.exec("DELETE FROM content_topics");
   await env.DB.exec("DELETE FROM content_categories");
   await env.DB.prepare("INSERT OR IGNORE INTO users (sub, email, role, created_at) VALUES ('u1','u1@e.com','member',1)").run();
   await env.DB.prepare("INSERT OR IGNORE INTO users (sub, email, role, created_at) VALUES ('u2','u2@e.com','member',1)").run();
@@ -110,5 +113,40 @@ describe("PATCH/DELETE /api/content/schedules/:id", () => {
 
     expect((await SELF.fetch(`https://e.com/api/content/schedules/${id}`, { method: "DELETE", headers: { cookie: ck } })).status).toBe(204);
     expect(await env.DB.prepare("SELECT id FROM content_schedules WHERE id=?").bind(id).first()).toBeNull();
+  });
+});
+
+describe("중복 방지", () => {
+  it("이미 예약했거나 등록한 주제는 다시 예약할 수 없다(표기 변형 포함)", async () => {
+    const ck = await userCookie();
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2026-12-10", title: "부의 추월차선 - 엠제이 드마코" })).status).toBe(201);
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2027-01-10", title: "부의 추월 차선" })).status).toBe(409);
+
+    await env.DB.prepare("INSERT INTO content_topics (id, owner_sub, topic, created_at) VALUES ('t1','u1','원씽 - 게리 켈러',1)").run();
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2026-12-11", title: "원씽" })).status).toBe(409);
+  });
+
+  it("건너뛴 예약의 주제는 다시 예약할 수 있고, 되돌리기는 중복이면 막는다", async () => {
+    const ck = await userCookie();
+    const { id } = await (await post(ck, { category_id: "c1", scheduled_date: "2026-12-10", title: "데미안" })).json<{ id: string }>();
+    const patch = (body: unknown) => SELF.fetch(`https://e.com/api/content/schedules/${id}`, {
+      method: "PATCH", headers: { cookie: ck, "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    expect((await patch({ status: "skipped" })).status).toBe(204);
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2026-12-20", title: "데미안" })).status).toBe(201);
+    expect((await patch({ status: "planned" })).status).toBe(409);
+  });
+
+  it("후보 목록은 예약·등록된 추천을 뺀다", async () => {
+    const ck = await userCookie();
+    await env.DB.exec("DELETE FROM content_recommendations");
+    for (const [rid, t] of [["r1", "사피엔스"], ["r2", "원씽"], ["r3", "데미안"]] as const) {
+      await env.DB.prepare("INSERT INTO content_recommendations (id,owner_sub,title,recommender,status,created_at,updated_at,category_id) VALUES (?,?,?,'대공','pending',1,1,'c1')").bind(rid, "u1", t).run();
+    }
+    await post(ck, { category_id: "c1", scheduled_date: "2026-12-10", title: "사피엔스 - 유발 하라리" });
+    await env.DB.prepare("INSERT INTO content_topics (id, owner_sub, topic, created_at) VALUES ('t2','u1','원씽',1)").run();
+    const res = await SELF.fetch("https://e.com/api/content/schedules/candidates?category_id=c1", { headers: { cookie: ck } });
+    const { candidates } = await res.json<{ candidates: { title: string }[] }>();
+    expect(candidates.map((r) => r.title)).toEqual(["데미안"]);
   });
 });
