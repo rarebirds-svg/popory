@@ -6,3 +6,4 @@ export * from "./content_job";
 export * from "./content_publish";
 export * from "./content_recommendation";
 export * from "./content_category";
+export * from "./content_schedule";

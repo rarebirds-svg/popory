@@ -1,0 +1,114 @@
+// 예약 컨텐츠 API 테스트 — 월 조회·생성 검증·계정 격리·수정·삭제.
+import { env, SELF } from "cloudflare:test";
+import { describe, it, expect, beforeEach } from "vitest";
+import { ensureActiveKey } from "../db/signing_keys";
+import { signSession } from "@popory/auth";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv extends Env {}
+}
+import type { Env } from "../types";
+
+async function userCookie(sub = "u1", email = "u1@e.com") {
+  await env.DB.prepare("INSERT OR IGNORE INTO users (sub, email, role, created_at) VALUES (?,?,'member',1)").bind(sub, email).run();
+  const k = await ensureActiveKey(env.DB);
+  const t = await signSession({ privateJwk: k.privateJwk, kid: k.kid, claims: { sub, email, role: "member" } });
+  return `popory_session=${t}`;
+}
+
+async function post(ck: string, body: unknown) {
+  return SELF.fetch("https://e.com/api/content/schedules", {
+    method: "POST", headers: { cookie: ck, "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
+async function list(ck: string, month: string, cat = "c1") {
+  const res = await SELF.fetch(`https://e.com/api/content/schedules?category_id=${cat}&month=${month}`, { headers: { cookie: ck } });
+  return res;
+}
+
+beforeEach(async () => {
+  await env.DB.exec("DELETE FROM content_schedules");
+  await env.DB.exec("DELETE FROM content_categories");
+  await env.DB.prepare("INSERT OR IGNORE INTO users (sub, email, role, created_at) VALUES ('u1','u1@e.com','member',1)").run();
+  await env.DB.prepare("INSERT OR IGNORE INTO users (sub, email, role, created_at) VALUES ('u2','u2@e.com','member',1)").run();
+  await env.DB.prepare("INSERT INTO content_categories (id,owner_sub,name,slug,sort_order,created_at,updated_at) VALUES ('c1','u1','책','book',0,1,1)").run();
+  await env.DB.prepare("INSERT INTO content_categories (id,owner_sub,name,slug,sort_order,created_at,updated_at) VALUES ('c2','u2','남의책','book',0,1,1)").run();
+});
+
+describe("POST /api/content/schedules", () => {
+  it("생성 후 해당 월 조회에만 나온다 — 날짜순, platforms 배열", async () => {
+    const ck = await userCookie();
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2026-12-20", title: "원씽", platforms: ["youtube", "shorts", "youtube"] })).status).toBe(201);
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2026-12-03", title: "사피엔스" })).status).toBe(201);
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2027-01-02", title: "다음달" })).status).toBe(201);
+
+    const res = await list(ck, "2026-12");
+    expect(res.status).toBe(200);
+    const { schedules } = await res.json<{ schedules: { title: string; platforms: string[]; status: string }[] }>();
+    expect(schedules.map((s) => s.title)).toEqual(["사피엔스", "원씽"]);
+    expect(schedules[1]!.platforms).toEqual(["youtube", "shorts"]);
+    expect(schedules[0]!.status).toBe("planned");
+  });
+
+  it("없는 날짜·잘못된 유형은 400", async () => {
+    const ck = await userCookie();
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2026-02-31", title: "x" })).status).toBe(400);
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2026-12-01", title: "x", platforms: ["tiktok"] })).status).toBe(400);
+    expect((await post(ck, { category_id: "c1", scheduled_date: "2026-12-01", title: "  " })).status).toBe(400);
+  });
+
+  it("남의 카테고리에는 예약할 수 없다", async () => {
+    const ck = await userCookie();
+    expect((await post(ck, { category_id: "c2", scheduled_date: "2026-12-01", title: "x" })).status).toBe(404);
+  });
+
+  it("미인증 401", async () => {
+    const res = await SELF.fetch("https://e.com/api/content/schedules", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ category_id: "c1", scheduled_date: "2026-12-01", title: "x" }),
+    });
+    expect(res.status).toBe(401);
+  });
+});
+
+describe("GET /api/content/schedules", () => {
+  it("month 형식이 틀리면 400", async () => {
+    const ck = await userCookie();
+    expect((await list(ck, "2026-13")).status).toBe(400);
+    expect((await list(ck, "202612")).status).toBe(400);
+  });
+
+  it("다른 계정의 예약은 보이지 않는다", async () => {
+    const ck2 = await userCookie("u2", "u2@e.com");
+    await post(ck2, { category_id: "c2", scheduled_date: "2026-12-05", title: "남의것" });
+    const ck = await userCookie();
+    const { schedules } = await (await list(ck, "2026-12", "c2")).json<{ schedules: unknown[] }>();
+    expect(schedules).toEqual([]);
+  });
+});
+
+describe("PATCH/DELETE /api/content/schedules/:id", () => {
+  it("날짜 이동·생성 연결·삭제", async () => {
+    const ck = await userCookie();
+    const { id } = await (await post(ck, { category_id: "c1", scheduled_date: "2026-12-10", title: "원씽" })).json<{ id: string }>();
+
+    const p = await SELF.fetch(`https://e.com/api/content/schedules/${id}`, {
+      method: "PATCH", headers: { cookie: ck, "content-type": "application/json" },
+      body: JSON.stringify({ scheduled_date: "2027-01-04", status: "created", topic_id: "t1" }),
+    });
+    expect(p.status).toBe(204);
+    const row = await env.DB.prepare("SELECT scheduled_date, status, topic_id FROM content_schedules WHERE id=?").bind(id).first();
+    expect(row).toEqual({ scheduled_date: "2027-01-04", status: "created", topic_id: "t1" });
+
+    // 다른 계정은 수정·삭제 불가
+    const ck2 = await userCookie("u2", "u2@e.com");
+    const p2 = await SELF.fetch(`https://e.com/api/content/schedules/${id}`, {
+      method: "PATCH", headers: { cookie: ck2, "content-type": "application/json" }, body: JSON.stringify({ title: "탈취" }),
+    });
+    expect(p2.status).toBe(404);
+    expect((await SELF.fetch(`https://e.com/api/content/schedules/${id}`, { method: "DELETE", headers: { cookie: ck2 } })).status).toBe(404);
+
+    expect((await SELF.fetch(`https://e.com/api/content/schedules/${id}`, { method: "DELETE", headers: { cookie: ck } })).status).toBe(204);
+    expect(await env.DB.prepare("SELECT id FROM content_schedules WHERE id=?").bind(id).first()).toBeNull();
+  });
+});

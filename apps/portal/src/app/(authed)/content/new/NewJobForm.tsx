@@ -11,7 +11,8 @@ const CHECK_LABEL = "flex items-center gap-2 cursor-pointer text-sm text-popory-
 interface StyleProfile { id: string; name: string; }
 interface SourceInput { id: string; url: string; note: string; }
 
-export function NewJobForm({ profiles, initialTopic = "", categories, defaultCategoryId }: { profiles: StyleProfile[]; initialTopic?: string; categories: { id: string; name: string }[]; defaultCategoryId?: string }) {
+// initialPlatforms: 예약 컨텐츠에서 넘어올 때 미리 고른 유형. scheduleId: 생성되면 그 예약을 '생성됨'으로 바꾼다.
+export function NewJobForm({ profiles, initialTopic = "", categories, defaultCategoryId, initialPlatforms, scheduleId }: { profiles: StyleProfile[]; initialTopic?: string; categories: { id: string; name: string }[]; defaultCategoryId?: string; initialPlatforms?: string[]; scheduleId?: string }) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [submitting, setSubmitting] = useState(false);
@@ -23,15 +24,16 @@ export function NewJobForm({ profiles, initialTopic = "", categories, defaultCat
   const [sources, setSources] = useState<SourceInput[]>([]);
 
   // 플랫폼 체크박스
-  const [naverBlog, setNaverBlog] = useState(true);
-  const [youtube, setYoutube] = useState(true);
-  const [shorts, setShorts] = useState(true);
+  const pick = (key: string, fallback: boolean) => (initialPlatforms ? initialPlatforms.includes(key) : fallback);
+  const [naverBlog, setNaverBlog] = useState(() => pick("naver-blog", true));
+  const [youtube, setYoutube] = useState(() => pick("youtube", true));
+  const [shorts, setShorts] = useState(() => pick("shorts", true));
   // 쇼츠 1개를 어디에 올릴지(업로드 대상). 기본 전부.
   const [shToYoutube, setShToYoutube] = useState(true);
   const [shToInsta, setShToInsta] = useState(true);
   const [shToFacebook, setShToFacebook] = useState(true);
-  const [instaImage, setInstaImage] = useState(false);
-  const [ytPost, setYtPost] = useState(false);
+  const [instaImage, setInstaImage] = useState(() => pick("instagram-image", false));
+  const [ytPost, setYtPost] = useState(() => pick("youtube-post", false));
 
   // YouTube 동영상 옵션
   const [ytLength, setYtLength] = useState<"3"|"5"|"7"|"10">("10");
@@ -97,6 +99,13 @@ export function NewJobForm({ profiles, initialTopic = "", categories, defaultCat
         return;
       }
       const { topic_id } = (await res.json()) as { topic_id: string };
+      if (scheduleId) {
+        // 예약 연결은 부가 기능이다 — 실패해도 생성 흐름은 막지 않는다.
+        await fetch(`${API_BASE}/api/content/schedules/${encodeURIComponent(scheduleId)}`, {
+          method: "PATCH", credentials: "include", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ status: "created", topic_id }),
+        }).catch(() => undefined);
+      }
       startTransition(() => {
         router.push(`/content/topics/${topic_id}`);
         router.refresh();

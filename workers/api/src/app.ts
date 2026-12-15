@@ -21,6 +21,7 @@ import { mountPublished } from "./routes/published";
 import { mountContentTopics } from "./routes/content_topics";
 import { mountContentCategories } from "./routes/content_categories";
 import { mountContentRecommendations } from "./routes/content_recommendations";
+import { mountContentSchedules } from "./routes/content_schedules";
 import { mountContentJobs } from "./routes/content_jobs";
 import { mountContentStyleProfiles } from "./routes/content_style_profiles";
 import { mountContentAiImage } from "./routes/content_ai_image";
@@ -73,6 +74,7 @@ export function createApp() {
   mountContentTopics(app);
   mountContentCategories(app);
   mountContentRecommendations(app);
+  mountContentSchedules(app);
   mountContentMediaToken(app);
   mountContentInstagram(app);
   mountContentInstagramUpload(app);
