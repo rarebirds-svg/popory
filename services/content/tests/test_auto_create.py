@@ -192,3 +192,64 @@ def _logs(logs_dir) -> list[dict]:
     for f in sorted(logs_dir.glob("*.log")):
         lines += [json.loads(l) for l in f.read_text(encoding="utf-8").splitlines() if l.strip()]
     return lines
+
+
+# 포털 [예약 컨텐츠]에 오늘 날짜 예약이 있으면 대기열보다 먼저, 예약한 유형 그대로 만든다.
+def test_run_prefers_today_schedule(tmp_path, monkeypatch):
+    monkeypatch.setenv("POPORY_RECOMMEND_OWNER", "u")
+    monkeypatch.setattr(auto_create, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(auto_create, "today_kst", lambda: "2026-12-16")
+
+    class FakeClient:
+        def __init__(self): self.gets, self.posted = [], []
+        def get(self, url):
+            self.gets.append(url)
+            if "schedules/service-due" in url:
+                return {"schedules": [
+                    {"id": "s1", "title": "레버리지 - 롭 무어", "platforms": ["naver-blog", "youtube", "shorts", "instagram-image", "youtube-post"]},
+                    {"id": "s2", "title": "두 번째 예약", "platforms": []},
+                ]}
+            pytest.fail(f"예약이 있으면 추천 대기열을 조회하면 안 된다: {url}")
+        def post(self, url, json=None):
+            self.posted.append((url, json)); return {"topic_id": "t1", "job_ids": ["a"]}
+    fc = FakeClient()
+    monkeypatch.setattr(auto_create, "_client", lambda: fc)
+
+    assert auto_create.run() == 0
+    assert "date=2026-12-16" in fc.gets[0] and "category_slug=book-review" in fc.gets[0]
+    assert len(fc.posted) == 1
+    url, body = fc.posted[0]
+    assert url == "/api/content/topics/service-create"
+    assert body["schedule_id"] == "s1"
+    assert body["topic"] == "레버리지 - 롭 무어"
+    assert body["author"] == "롭 무어"
+    assert [p["platform"] for p in body["platforms"]] == ["naver-blog", "youtube", "shorts", "instagram-image", "youtube-post"]
+    assert "recommendation_id" not in body
+
+
+# 예약 조회가 실패해도 그날을 거르지 않고 추천 대기열로 넘어간다.
+def test_run_schedule_fetch_fail_falls_back_to_queue(tmp_path, monkeypatch):
+    monkeypatch.setenv("POPORY_RECOMMEND_OWNER", "u")
+    monkeypatch.setattr(auto_create, "LOGS_DIR", tmp_path)
+
+    class FakeClient:
+        def __init__(self): self.posted = []
+        def get(self, url):
+            if "schedules/service-due" in url:
+                raise auto_create.PortalError("boom", exit_code=5)
+            return {"recommendations": [{"id": "r1", "title": "원씽", "author": "게리 켈러"}]}
+        def post(self, url, json=None):
+            self.posted.append((url, json)); return {"topic_id": "t1", "job_ids": ["a"]}
+    fc = FakeClient()
+    monkeypatch.setattr(auto_create, "_client", lambda: fc)
+
+    assert auto_create.run() == 0
+    _, body = fc.posted[0]
+    assert body["recommendation_id"] == "r1"
+    assert "schedule_id" not in body
+
+
+def test_split_title_author():
+    assert auto_create.split_title_author("레버리지 - 롭 무어") == ("레버리지", "롭 무어")
+    assert auto_create.split_title_author("데미안") == ("데미안", None)
+    assert auto_create.split_title_author("A - B - C") == ("A - B", "C")
