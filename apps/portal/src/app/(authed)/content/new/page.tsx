@@ -26,12 +26,12 @@ async function fetchCategories(cookie: string): Promise<Category[]> {
   return categories.map((c) => ({ id: c.id, name: c.name }));
 }
 
-export default async function NewJobPage({ searchParams }: { searchParams: Promise<{ topic?: string; category?: string }> }) {
+export default async function NewJobPage({ searchParams }: { searchParams: Promise<{ topic?: string; category?: string; platforms?: string; schedule?: string }> }) {
   const user = await getCurrentUser();
   if (!user) redirect("/");
   const cookie = (await headers()).get("cookie") ?? "";
   const [profiles, categories] = await Promise.all([fetchProfiles(cookie), fetchCategories(cookie)]);
-  const { topic, category } = await searchParams;
+  const { topic, category, platforms, schedule } = await searchParams;
 
   return (
     <div>
@@ -39,7 +39,8 @@ export default async function NewJobPage({ searchParams }: { searchParams: Promi
       <main className="mx-auto max-w-2xl px-4 py-10">
         <Kicker>새 콘텐츠</Kicker>
         <h1 className="mt-3 font-serif text-3xl font-semibold tracking-tight text-popory-fg">컨텐츠 만들기</h1>
-        <NewJobForm profiles={profiles} initialTopic={topic ?? ""} categories={categories} defaultCategoryId={category} />
+        <NewJobForm profiles={profiles} initialTopic={topic ?? ""} categories={categories} defaultCategoryId={category}
+          initialPlatforms={platforms ? platforms.split(",") : undefined} scheduleId={schedule} />
       </main>
     </div>
   );
