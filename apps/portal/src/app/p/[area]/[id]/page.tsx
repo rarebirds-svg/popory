@@ -1,6 +1,7 @@
 // 단일 publish 본문 (Markdown 렌더). 에디토리얼 셸.
-import { Kicker } from "@popory/ui";
+import { Header, Kicker } from "@popory/ui";
 import { API_BASE } from "@/lib/env";
+import { getOptionalUser } from "@/lib/session";
 import { MarkdownBody } from "./markdown-body";
 import { TagBar } from "./TagBar";
 
@@ -16,14 +17,20 @@ function parseTags(raw: unknown): string[] {
 
 export default async function ItemPage({ params }: { params: Promise<{ area: string; id: string }> }) {
   const { area, id } = await params;
-  const res = await fetch(`${API_BASE}/api/published_items/${id}`, { cache: "no-store" });
+  const [res, user] = await Promise.all([
+    fetch(`${API_BASE}/api/published_items/${id}`, { cache: "no-store" }),
+    getOptionalUser(),
+  ]);
+  const header = <Header email={user?.email} role={user?.role} apiBase={API_BASE} current="brief" />;
   if (!res.ok) {
-    return <main className="mx-auto max-w-2xl px-4 py-12 text-sm text-popory-muted">없는 글입니다.</main>;
+    return <>{header}<main className="mx-auto max-w-2xl px-4 py-12 text-sm text-popory-muted">없는 글입니다.</main></>;
   }
   const item = (await res.json()) as { title: string; summary: string | null; body: string; tags?: unknown };
   const tags = parseTags(item.tags);
   const categoryLabel = area.replace(/^brief-/, "");
   return (
+    <>
+    {header}
     <main className="mx-auto max-w-2xl px-4 py-10">
       <a href={`/p/${area}`} className="text-xs text-popory-muted hover:text-popory-fg">← 목록으로</a>
       <div className="mt-4">
@@ -41,5 +48,6 @@ export default async function ItemPage({ params }: { params: Promise<{ area: str
       </article>
       {tags.length > 0 && <TagBar tags={tags} />}
     </main>
+    </>
   );
 }

@@ -24,7 +24,7 @@ export default async function ContentHome() {
   const categories = await fetchCategories(cookie);
   return (
     <div>
-      <Header email={user.email} role={user.role} apiBase={API_BASE} />
+      <Header email={user.email} role={user.role} apiBase={API_BASE} current="content" />
       <main className="mx-auto max-w-3xl px-4 py-10">
         <Kicker>콘텐츠 스튜디오</Kicker>
         <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">

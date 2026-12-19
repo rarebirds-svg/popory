@@ -20,7 +20,7 @@ export default async function StylesPage() {
 
   return (
     <div>
-      <Header email={user.email} role={user.role} apiBase={API_BASE} />
+      <Header email={user.email} role={user.role} apiBase={API_BASE} current="content" />
       <main className="mx-auto max-w-2xl px-4 py-10">
         <Kicker>스타일 프로필</Kicker>
         <div className="mt-3 flex items-baseline gap-3">

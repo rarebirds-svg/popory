@@ -213,7 +213,7 @@ export default async function TopicDetailPage({ params }: { params: Promise<{ id
 
   return (
     <div>
-      <Header email={user.email} role={user.role} apiBase={API_BASE} />
+      <Header email={user.email} role={user.role} apiBase={API_BASE} current="content" />
       <main className="mx-auto max-w-3xl px-4 py-10">
         <Kicker>컨텐츠 주제</Kicker>
         <div className="mt-3 flex items-baseline gap-3">

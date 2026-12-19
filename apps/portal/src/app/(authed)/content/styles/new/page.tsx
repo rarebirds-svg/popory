@@ -13,7 +13,7 @@ export default async function NewStylePage() {
   if (!user) redirect("/");
   return (
     <div>
-      <Header email={user.email} role={user.role} apiBase={API_BASE} />
+      <Header email={user.email} role={user.role} apiBase={API_BASE} current="content" />
       <main className="mx-auto max-w-2xl px-4 py-10">
         <Kicker>새 스타일 프로필</Kicker>
         <h1 className="mt-3 font-serif text-3xl font-semibold tracking-tight text-popory-fg">내 글 샘플 등록</h1>

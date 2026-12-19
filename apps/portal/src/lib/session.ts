@@ -14,3 +14,12 @@ export async function getCurrentUser(): Promise<SessionUser | null> {
   if (!res.ok) throw new Error(`/api/me ${res.status}`);
   return (await res.json()) as SessionUser;
 }
+
+// 공개 페이지(브리핑 등) 헤더용. 비로그인이거나 /api/me 가 실패해도 페이지는 그대로 보이도록 null 을 돌려준다.
+export async function getOptionalUser(): Promise<SessionUser | null> {
+  try {
+    return await getCurrentUser();
+  } catch {
+    return null;
+  }
+}
