@@ -1,4 +1,5 @@
 // 포털 상단 헤더(공통 GNB). 로고·앱 전환 메뉴·사용자 정보·로그아웃을 제공한다. 재무상태표·포트폴리오·트레이딩 앱도 같은 모양을 복사해 쓴다.
+import { CenterActiveApp } from "./CenterActiveApp";
 
 // 앱 전환 메뉴. 순서와 이름은 balance-sheet·portfolio 저장소의 GNB와 같게 유지한다.
 export type AppKey = "brief" | "content" | "balance" | "portfolio" | "trading" | "admin";
@@ -51,6 +52,7 @@ export function Header({
                 </a>
               );
             })}
+            <CenterActiveApp />
           </nav>
         ) : (
           <span className="flex-1" />
