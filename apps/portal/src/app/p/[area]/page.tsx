@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { Kicker } from "@popory/ui";
 import { API_BASE } from "@/lib/env";
+import { SiteHeader } from "../SiteHeader";
 
 export const dynamic = "force-dynamic";
 export const runtime = "edge";
@@ -11,6 +12,18 @@ interface Item {
   title: string;
   summary: string | null;
   published_at: number;
+}
+
+// 카테고리 한국어 이름. 목록에 없거나 실패하면 slug 를 그대로 쓴다.
+async function fetchCategoryName(slug: string): Promise<string> {
+  try {
+    const res = await fetch(`${API_BASE}/api/brief-categories`, { cache: "no-store" });
+    if (!res.ok) return slug;
+    const { items } = (await res.json()) as { items: { slug: string; name: string }[] };
+    return items.find((i) => i.slug === slug)?.name ?? slug;
+  } catch {
+    return slug;
+  }
 }
 
 async function fetchItems(area: string): Promise<Item[]> {
@@ -39,10 +52,15 @@ export default async function AreaListPage({
   params: Promise<{ area: string }>;
 }) {
   const { area } = await params;
-  const items = await fetchItems(area);
-  const categoryLabel = area.replace(/^brief-/, "");
+  const slug = area.replace(/^brief-/, "");
+  const [items, categoryLabel] = await Promise.all([
+    fetchItems(area),
+    area.startsWith("brief-") ? fetchCategoryName(slug) : Promise.resolve(slug),
+  ]);
 
   return (
+    <>
+    <SiteHeader />
     <main className="mx-auto max-w-3xl px-4 py-10">
       <Kicker>{categoryLabel}</Kicker>
       <h1 className="mt-3 font-serif text-3xl font-semibold tracking-tight text-popory-fg">
@@ -71,5 +89,6 @@ export default async function AreaListPage({
         )}
       </div>
     </main>
+    </>
   );
 }

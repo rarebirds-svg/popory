@@ -1,5 +1,6 @@
 // 단일 publish 본문 (Markdown 렌더). 에디토리얼 셸.
 import { Kicker } from "@popory/ui";
+import { SiteHeader } from "../../SiteHeader";
 import { API_BASE } from "@/lib/env";
 import { MarkdownBody } from "./markdown-body";
 import { TagBar } from "./TagBar";
@@ -24,6 +25,8 @@ export default async function ItemPage({ params }: { params: Promise<{ area: str
   const tags = parseTags(item.tags);
   const categoryLabel = area.replace(/^brief-/, "");
   return (
+    <>
+    <SiteHeader />
     <main className="mx-auto max-w-2xl px-4 py-10">
       <a href={`/p/${area}`} className="text-xs text-popory-muted hover:text-popory-fg">← 목록으로</a>
       <div className="mt-4">
@@ -41,5 +44,6 @@ export default async function ItemPage({ params }: { params: Promise<{ area: str
       </article>
       {tags.length > 0 && <TagBar tags={tags} />}
     </main>
+    </>
   );
 }
