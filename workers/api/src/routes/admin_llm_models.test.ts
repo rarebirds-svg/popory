@@ -14,6 +14,7 @@ import type { Env } from "../types";
 beforeEach(async () => {
   await env.DB.exec("DELETE FROM users");
   await env.DB.exec("DELETE FROM llm_model_settings");
+  await env.DB.exec("DELETE FROM llm_effort_settings");
 });
 
 async function cookie(role: "member" | "admin") {
@@ -232,5 +233,64 @@ describe("admin llm-models", () => {
     expect(new RegExp(body.custom_model.pattern).test("gpt 4")).toBe(false);
     expect(body.custom_model.prefixes).toEqual({ claude: "claude-", gemini: "gemini-" });
     expect(body.custom_model.max_length).toBeGreaterThan(0);
+  });
+
+  describe("노력(effort)", () => {
+    async function put(body: unknown, c: string) {
+      return SELF.fetch("https://example.com/api/admin/llm-models", {
+        method: "PUT", headers: { cookie: c, "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+    }
+
+    it("설정 전에는 모든 기능이 null 이고 선택지가 내려온다", async () => {
+      const c = await cookie("admin");
+      const body = await (await SELF.fetch("https://example.com/api/admin/llm-models", { headers: { cookie: c } })).json() as
+        { efforts: { id: string }[]; features: { effort: string | null }[] };
+      expect(body.efforts.map((e) => e.id)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+      expect(body.features.every((f) => f.effort === null)).toBe(true);
+    });
+
+    it("저장하면 워커가 그 기능의 노력만 받는다", async () => {
+      const c = await cookie("admin");
+      expect((await put({ settings: {}, efforts: { video_script: "high", image_review: "low" } }, c)).status).toBe(204);
+      const t = await workerToken();
+      const body = await (await SELF.fetch("https://example.com/api/content/llm-models", { headers: { authorization: `Bearer ${t}` } })).json() as
+        { efforts: Record<string, string> };
+      expect(body.efforts).toEqual({ video_script: "high", image_review: "low" });
+    });
+
+    it("모델을 기본값으로 되돌려도 노력은 남는다", async () => {
+      const c = await cookie("admin");
+      await put({ settings: { blog: "claude-opus-5" }, efforts: { blog: "medium" } }, c);
+      await put({ settings: { blog: "" } }, c);
+      const body = await (await SELF.fetch("https://example.com/api/admin/llm-models", { headers: { cookie: c } })).json() as
+        { features: { key: string; overridden: boolean; effort: string | null }[] };
+      const blog = body.features.find((f) => f.key === "blog")!;
+      expect(blog.overridden).toBe(false);
+      expect(blog.effort).toBe("medium");
+    });
+
+    it("빈 값이면 지운다", async () => {
+      const c = await cookie("admin");
+      await put({ settings: {}, efforts: { blog: "max" } }, c);
+      await put({ settings: {}, efforts: { blog: "" } }, c);
+      const row = await env.DB.prepare("SELECT 1 FROM llm_effort_settings WHERE feature = 'blog'").first();
+      expect(row).toBeNull();
+    });
+
+    it("모르는 값·기능은 400", async () => {
+      const c = await cookie("admin");
+      expect((await put({ settings: {}, efforts: { blog: "ultra" } }, c)).status).toBe(400);
+      expect((await put({ settings: {}, efforts: { nope: "low" } }, c)).status).toBe(400);
+      expect((await put({ settings: {}, efforts: { blog: 3 } }, c)).status).toBe(400);
+    });
+
+    it("DB 에 남은 모르는 값은 워커로 새지 않는다", async () => {
+      await env.DB.prepare("INSERT INTO llm_effort_settings (feature, effort, updated_at) VALUES ('blog', 'ultra', 1)").run();
+      const t = await workerToken();
+      const body = await (await SELF.fetch("https://example.com/api/content/llm-models", { headers: { authorization: `Bearer ${t}` } })).json() as
+        { efforts: Record<string, string> };
+      expect(body.efforts).toEqual({});
+    });
   });
 });

@@ -29,7 +29,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from popory_content.generate import (run_claude_cli, run_claude_cli_once, model_for, GenerateError,
+from popory_content.generate import (run_claude_cli, run_claude_cli_once, model_for, effort_for, GenerateError,
                                      is_usage_limit, PARSE_FAIL_TAIL)
 from popory_content.log import append_log
 from popory_content.portal_client import PortalError
@@ -221,7 +221,7 @@ FOLLOWUP_PROMPT = """알림은 오지 않습니다. 이 세션은 비대화형�
 
 def _publish_via_session(task: dict[str, Any], body_path: Path, *, call=run_claude_cli_once) -> dict[str, Any]:
     """브라우저 세션을 돌리고, 태그 없이 끝나면 같은 대화를 이어 한 번 더 마무리시킨다."""
-    kw = dict(model=model_for("publish_browser"), timeout_seconds=TIMEOUT_SECONDS,
+    kw = dict(model=model_for("publish_browser"), effort=effort_for("publish_browser"), timeout_seconds=TIMEOUT_SECONDS,
               allowed_tools=BROWSER_TOOLS, cwd=PUBLISH_CWD or None)
     text, sid = call(system_prompt=SYSTEM_PROMPT, user_msg=build_instructions(task, body_path),
                      job_id=f"{task['job_id']}_publish", **kw)
@@ -334,7 +334,7 @@ def publish(task: dict[str, Any], *, runner=None, call=run_claude_cli_once) -> d
         elif runner is not None:
             result = runner(system_prompt=SYSTEM_PROMPT, user_msg=build_instructions(task, body_path),
                             parse=parse_publish_result, job_id=f"{task['job_id']}_publish",
-                            model=model_for("publish_browser"), timeout_seconds=TIMEOUT_SECONDS,
+                            model=model_for("publish_browser"), effort=effort_for("publish_browser"), timeout_seconds=TIMEOUT_SECONDS,
                             max_attempts=MAX_ATTEMPTS, allowed_tools=BROWSER_TOOLS,
                             cwd=PUBLISH_CWD or None)
         else:

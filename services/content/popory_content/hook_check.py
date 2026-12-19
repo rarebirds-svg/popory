@@ -16,7 +16,7 @@ import os
 import re
 from typing import Any, Callable
 
-from popory_content.generate import run_claude_cli, model_for, GenerateError
+from popory_content.generate import run_claude_cli, model_for, effort_for, GenerateError
 
 ENABLED = os.environ.get("POPORY_HOOK_CHECK", "1") != "0"
 TIMEOUT_SECONDS = int(os.environ.get("POPORY_HOOK_CHECK_TIMEOUT", "300"))
@@ -194,7 +194,7 @@ def check_hook(scenes: list[dict[str, Any]], meta: dict[str, Any], *,
         verdict = runner(system_prompt=SHORTS_SYSTEM_PROMPT if shorts else SYSTEM_PROMPT,
                          user_msg=_user_message(scenes, meta, sentences[:4], shorts),
                          parse=_parse_verdict, job_id=f"{job_id}_hook_check",
-                         model=MODEL_ENV or model_for("script_review"),
+                         model=MODEL_ENV or model_for("script_review"), effort=effort_for("script_review"),
                          timeout_seconds=TIMEOUT_SECONDS, max_attempts=MAX_ATTEMPTS, allowed_tools=())
     except GenerateError as e:
         return {"status": "unavailable", "error": str(e)[:200], "before": before}

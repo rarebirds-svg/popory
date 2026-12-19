@@ -13,6 +13,8 @@ export interface ModelOption { id: string; label: string; note: string; provider
 // 넣지 않는다 — 워커가 못 부르는 모델을 고를 수 있게 두면 그날 잡이 죽는다.
 export interface ServiceGroup { key: string; label: string; description: string; providers: string[] }
 // 목록에 없는 새 모델을 직접 적을 때 통과해야 하는 형식. 서버(llm_catalog)가 내려주는 값 그대로다.
+// claude CLI --effort 선택지. 서버(llm_catalog.EFFORTS)가 내려준다.
+export interface EffortOption { id: string; label: string; note: string }
 export interface CustomModelRule { pattern: string; max_length: number; prefixes: Record<string, string> }
 export interface FeatureRow {
   key: string;
@@ -25,6 +27,8 @@ export interface FeatureRow {
   overridden: boolean;
   updated_at: number | null;
   updated_by: string | null;
+  // 노력(--effort). null 이면 설정 없음 — CLI 기본값으로 돈다.
+  effort: string | null;
 }
 
 // select 의 "직접 입력" 항목 값. 모델 id 형식(소문자+구분자)과 겹치지 않는 문자열이어야 한다.
@@ -61,10 +65,11 @@ function SubmitButton({ dirty, blocked }: { dirty: boolean; blocked: boolean }) 
 }
 
 export function ModelForm({
-  features, models, services, customModel, action,
+  features, models, efforts, services, customModel, action,
 }: {
   features: FeatureRow[];
   models: ModelOption[];
+  efforts: EffortOption[];
   services: ServiceGroup[];
   customModel: CustomModelRule;
   action: (form: FormData) => Promise<void>;
@@ -72,7 +77,11 @@ export function ModelForm({
   const [picked, setPicked] = useState<Record<string, string>>(
     () => Object.fromEntries(features.map((f) => [f.key, f.model])),
   );
-  const dirty = features.some((f) => picked[f.key] !== f.model);
+  // 노력은 "" 가 설정 없음이다(select 값은 문자열이라 null 을 못 든다).
+  const [effort, setEffort] = useState<Record<string, string>>(
+    () => Object.fromEntries(features.map((f) => [f.key, f.effort ?? ""])),
+  );
+  const dirty = features.some((f) => picked[f.key] !== f.model || effort[f.key] !== (f.effort ?? ""));
   // 카탈로그 순서(services)를 따르되, 기능이 없는 서비스는 섹션을 그리지 않는다.
   const groups = services
     .map((s) => ({ ...s, rows: features.filter((f) => f.service === s.key) }))
@@ -92,7 +101,10 @@ export function ModelForm({
           <ul className="mt-4 space-y-4">
             {g.rows.map((f) => {
               const value = picked[f.key] ?? f.model;
-              const changed = value !== f.model;
+              const effortValue = effort[f.key] ?? "";
+              const changed = value !== f.model || effortValue !== (f.effort ?? "");
+              // 노력은 claude CLI 옵션이라 Gemini 모델에는 먹지 않는다. 값은 그대로 보내되 안내만 바꾼다.
+              const isGemini = value.startsWith(customModel.prefixes.gemini ?? "gemini-");
               const options = models.filter((m) => g.providers.includes(m.provider));
               // 목록에 없는 id 면 직접 입력 모드다 — 저장된 값이 목록 밖이어도 그대로 보인다.
               const custom = !options.some((m) => m.id === value);
@@ -122,6 +134,25 @@ export function ModelForm({
                     ))}
                     <option value={CUSTOM}>직접 입력 — 목록에 없는 새 모델 id</option>
                   </select>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <label htmlFor={`effort:${f.key}`} className="text-xs text-popory-muted">노력</label>
+                    <select
+                      id={`effort:${f.key}`}
+                      name={`effort:${f.key}`}
+                      value={effortValue}
+                      onChange={(e) => setEffort((p) => ({ ...p, [f.key]: e.target.value }))}
+                      autoComplete="off"
+                      className="rounded border border-popory-border bg-popory-bg px-2 py-1 text-sm text-popory-fg"
+                    >
+                      <option value="">기본 (CLI 기본값)</option>
+                      {efforts.map((e) => (
+                        <option key={e.id} value={e.id}>{e.label} — {e.note}</option>
+                      ))}
+                    </select>
+                    {isGemini && effortValue && (
+                      <span className="text-xs text-popory-muted">Gemini 모델에는 적용되지 않습니다</span>
+                    )}
+                  </div>
                   {custom && (
                     <>
                       <input

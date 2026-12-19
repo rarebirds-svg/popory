@@ -17,7 +17,7 @@ import os
 import re
 from typing import Any
 
-from popory_content.generate import run_claude_cli, model_for, GenerateError
+from popory_content.generate import run_claude_cli, model_for, effort_for, GenerateError
 
 ENABLED = os.environ.get("POPORY_SCRIPT_REVIEW", "1") != "0"
 TIMEOUT_SECONDS = int(os.environ.get("POPORY_SCRIPT_REVIEW_TIMEOUT", "300"))
@@ -128,7 +128,7 @@ def review_script(scenes: list[dict[str, Any]], meta: dict[str, Any], *,
                 + _script_text(scenes, meta))
     try:
         fixes = runner(system_prompt=SYSTEM_PROMPT, user_msg=user_msg, parse=_parse_fixes,
-                       job_id=f"{job_id}_script_review", model=MODEL_ENV or model_for("script_review"),
+                       job_id=f"{job_id}_script_review", model=MODEL_ENV or model_for("script_review"), effort=effort_for("script_review"),
                        timeout_seconds=TIMEOUT_SECONDS, max_attempts=MAX_ATTEMPTS,
                        allowed_tools=("WebSearch", "WebFetch"))
     except GenerateError as e:

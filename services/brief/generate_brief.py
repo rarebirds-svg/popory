@@ -31,7 +31,7 @@ from popory_brief import recent_history
 from popory_brief.claude_bin import find_claude_bin
 from popory_brief.fallback import fallback_model, fallback_skip_reason, restore_gemini_contract
 from popory_brief.response import ResponseFormatError, parse_response
-from popory_brief.llm_model import resolve_model
+from popory_brief.llm_model import claude_model_args, resolve_settings
 from popory_brief.seo_rules import seo_rules
 from popory_brief.seo_title import normalize_title
 
@@ -41,6 +41,8 @@ CLAUDE_BIN = find_claude_bin()
 DEFAULT_MODEL = "claude-sonnet-4-6"
 # 어드민 LLM 모델 설정의 기능키. 카테고리·커스텀 주제 모두 같은 "이슈 생성" 이다.
 LLM_FEATURE = "brief_issue"
+# 어드민의 brief_issue 노력. main 에서 채운다. None 이면 --effort 를 넘기지 않는다.
+EFFORT: str | None = None
 TIMEOUT_SECONDS = 1800
 
 
@@ -59,7 +61,7 @@ def _run_claude(*, model: str, system_text: str, user_msg: str,
     cmd = [
         CLAUDE_BIN,
         "--print",
-        "--model", model,
+        *claude_model_args(model, EFFORT),
         "--allowed-tools", "WebSearch", "WebFetch",
         "--system-prompt-file", str(sys_prompt_path),
         "--output-format", "text",
@@ -235,7 +237,11 @@ def main() -> None:
 
     # 명시한 --model > 어드민 설정 > 코드 기본값. 조회 실패는 기본값으로 흘린다.
     # 공급자는 모델 id 로 갈린다 — Gemini 는 API 키로, claude 는 로컬 CLI 로 돈다.
-    model = args.model or resolve_model(LLM_FEATURE, DEFAULT_MODEL)
+    # 노력은 어드민 설정만 따른다(--model 을 명시해도 노력은 어드민 값). claude 호출에만 붙는다.
+    global EFFORT
+    configured_model, EFFORT = resolve_settings(LLM_FEATURE, DEFAULT_MODEL)
+    model = args.model or configured_model
+    print(f"[brief] model={model} effort={EFFORT or 'default'}", file=sys.stderr, flush=True)
     use_gemini = gemini_client.is_gemini_model(model)
 
     # claude 경로에서만 CLI 존재를 따진다. Gemini 경로는 CLI 가 없는 머신에서도 돌아야 한다.
