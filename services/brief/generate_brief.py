@@ -27,6 +27,7 @@ from popory_brief.log import append_log, safe_error, KST
 from popory_brief import limit_detect
 from popory_brief import gemini_client
 from popory_brief import link_check
+from popory_brief import recent_history
 from popory_brief.claude_bin import find_claude_bin
 from popory_brief.fallback import fallback_model, fallback_skip_reason, restore_gemini_contract
 from popory_brief.response import ResponseFormatError, parse_response
@@ -271,6 +272,11 @@ def main() -> None:
     # 카테고리 매뉴얼 + 공통 SEO 규칙(제목 형식·소제목·키워드 배치·표). 규칙은 한 곳(seo_rules.py)에만 둔다.
     base_system = category.system_prompt + seo_rules(category, date_obj.date())
 
+    # 최근 발행 이력. 매일 새 세션이라 모델이 전날 쓴 내용을 몰라 같은 주제를 반복한다
+    # (popory_brief/recent_history.py). 조회 실패는 빈 블록으로 흘린다.
+    recent = recent_history.fetch_recent(category.area, date_obj.date())
+    history_text = recent_history.history_block(recent)
+
     def prompts(gemini: bool) -> tuple[str, str]:
         # 검색 지시는 공급자마다 다르게 적는다. claude 는 WebSearch 라는 도구를 실제로 들고 있고,
         # Gemini 는 도구 이름 대신 서버측 Google Search grounding 이 붙는다. Gemini 대체 실패 시
@@ -282,7 +288,7 @@ def main() -> None:
             f"{search_hint} 그날 발행된 보도자료·뉴스를 적극 수집한 뒤, "
             f"마지막 응답에 <body_markdown>...</body_markdown> 과 <meta_json>...</meta_json> 두 태그를 정확히 포함하세요. "
             f"meta_json의 published_at은 {published_at}을 그대로 사용하세요."
-        )
+        ) + history_text
         return system_text, user_msg
 
     # 한도·과부하는 백오프 재시도로 흡수하고, 흡수 못 한 장시간 한도는 exit 6 + reset epoch 로
@@ -356,6 +362,8 @@ def main() -> None:
         "cli": "generate_brief", "status": "ok",
         "category": category.slug, "date": date_str,
         "body_chars": len(body), "title": meta.get("title"),
+        # 중복 회피에 쓴 최근 발행 이력 건수. 0 이면 이력 조회가 안 된 것(반복 위험).
+        "history_items": len(recent),
     }
     if fallback_used:
         # 헬스체크가 "Claude 대체 발행" 을 이 필드로 가른다 — 대체 "시도" 가 아니라 "성공" 기준.
