@@ -4,6 +4,7 @@ import { Kicker } from "@popory/ui";
 import { API_BASE } from "@/lib/env";
 import { FilterChips, type CategoryMeta } from "./FilterChips";
 import { FeedList, type FeedItem } from "./FeedList";
+import { SiteHeader } from "../SiteHeader";
 
 export const dynamic = "force-dynamic";
 export const runtime = "edge";
@@ -108,14 +109,7 @@ export default async function BriefFeedPage({
 
   return (
     <>
-      <header className="border-b border-popory-border bg-popory-card">
-        <div className="mx-auto flex max-w-3xl items-center px-4 py-3.5">
-          <a href="/" className="flex items-center gap-2 text-lg font-bold tracking-tight text-popory-accent">
-            <span className="h-2.5 w-2.5 rounded-full bg-popory-accent" aria-hidden />
-            popory
-          </a>
-        </div>
-      </header>
+      <SiteHeader showFeedLink={false} />
       <main className="mx-auto max-w-3xl px-4 py-10">
         <Kicker>Daily Briefings</Kicker>
       <h1 className="mt-3 font-serif text-3xl font-semibold tracking-tight text-popory-fg">
