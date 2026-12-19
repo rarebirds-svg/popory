@@ -116,7 +116,7 @@ def test_real_categories_declare_seo_shape():
     weekly = real("realestate")
     assert weekly.weekly and weekly.title_suffix(datetime.date(2026, 9, 5)) == "9월 1주차 부동산 브리핑"
     # 옛 말머리 형식이 어느 SKILL.md 의 title 예시에도 남아 있지 않다.
-    for slug in ("realestate", "legal-ai", "naver", "geopolitics", "antitrust", "anticorruption",
+    for slug in ("realestate", "legal-ai", "naver", "geopolitics", "antitrust", "anticorruption", "ai-research",
                  "realestate-pick5", "realestate-pick5-blog"):
         sp = real(slug).system_prompt
         assert '"title": "[' not in sp, slug
