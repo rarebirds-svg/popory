@@ -29,6 +29,7 @@ const BADGE_COLORS: Record<string, { bg: string; text: string }> = {
   antitrust: { bg: "bg-green-100", text: "text-green-700" },
   "legal-ai": { bg: "bg-sky-100", text: "text-sky-700" },
   naver: { bg: "bg-emerald-100", text: "text-emerald-700" },
+  "ai-research": { bg: "bg-violet-100", text: "text-violet-700" },
 };
 
 export function FilterChips({ categories, customTopics, activeCat, isPersonalized }: Props) {
