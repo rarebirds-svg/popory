@@ -52,3 +52,23 @@ def test_falls_back_without_portal_base(monkeypatch):
     # 키·base 가 없는 환경(개발·테스트)에서 토큰 서명까지 가지 않는다.
     monkeypatch.delenv("POPORY_PORTAL_API_BASE", raising=False)
     assert llm_model.resolve_model("brief_issue", FALLBACK) == FALLBACK
+
+
+def test_resolve_settings_returns_effort(signed, monkeypatch):
+    monkeypatch.setattr(llm_model.requests, "get", lambda *a, **k: _Resp(
+        200, {"models": {"brief_issue": "claude-opus-5-5"}, "efforts": {"brief_issue": "high"}}))
+    assert llm_model.resolve_settings("brief_issue", FALLBACK) == ("claude-opus-5-5", "high")
+
+
+def test_resolve_settings_drops_unknown_or_missing_effort(signed, monkeypatch):
+    monkeypatch.setattr(llm_model.requests, "get", lambda *a, **k: _Resp(
+        200, {"models": {"brief_issue": "claude-opus-5-5"}, "efforts": {"brief_issue": "ultra"}}))
+    assert llm_model.resolve_settings("brief_issue", FALLBACK) == ("claude-opus-5-5", None)
+    monkeypatch.setattr(llm_model.requests, "get", lambda *a, **k: _Resp(200, {"models": {}}))
+    assert llm_model.resolve_settings("brief_issue", FALLBACK) == (FALLBACK, None)
+
+
+def test_claude_model_args():
+    assert llm_model.claude_model_args("m", None) == ["--model", "m"]
+    assert llm_model.claude_model_args("m", "low") == ["--model", "m", "--effort", "low"]
+    assert llm_model.claude_model_args("m", "bogus") == ["--model", "m"]

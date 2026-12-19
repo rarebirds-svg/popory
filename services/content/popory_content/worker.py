@@ -16,7 +16,8 @@ import requests
 from PIL import Image
 
 from popory_content.generate import (generate, GenerateError, generate_youtube_post,
-                                     set_model_overrides, model_for, is_usage_limit,
+                                     set_model_overrides, set_effort_overrides, model_for, effort_for,
+                                     is_usage_limit,
                                      usage_limited)
 from popory_content.video_prompt import build_shorts_system_prompt, build_shorts_user_message
 from popory_content.youtube_rules import attach_chapters
@@ -60,7 +61,7 @@ def _generate_carousel(*, topic: str, sources: list, style_samples: list, job_id
     sp = build_carousel_system_prompt(style_samples, slide_count=slide_count)
     um = build_carousel_user_message(topic, sources)
     return run_claude_cli(system_prompt=sp, user_msg=um, parse=parse_carousel, job_id=job_id,
-                          model=model_for("carousel"))
+                          model=model_for("carousel"), effort=effort_for("carousel"))
 POLL_INTERVAL_SECONDS = 20
 # 유휴 폴 간격 지수 백오프 상한. 잡이 없을 때 D1 폴링 read 를 줄인다
 # (2026-09-01 무료 티어 일일 row read 한도 소진). 새 잡 최대 대기 = 이 상한.
@@ -1146,6 +1147,9 @@ def refresh_model_overrides(client, *, force: bool = False) -> None:
         models = data.get("models")
         if isinstance(models, dict):
             set_model_overrides(models)
+            # 노력은 API 가 먼저 배포돼야 실린다. 키가 없으면(구 API) 전부 비워 CLI 기본값으로 돈다.
+            efforts = data.get("efforts")
+            set_effort_overrides(efforts if isinstance(efforts, dict) else None)
             _llm_models_fetched_at = now
     except Exception as e:  # noqa: BLE001 — 설정 조회 실패가 생성을 막으면 안 된다
         append_log(LOGS_DIR, {"worker": "content", "status": "llm_models_fetch_failed", "error": str(e)[:200]})

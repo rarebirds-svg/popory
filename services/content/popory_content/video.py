@@ -16,7 +16,7 @@ from typing import Any, NamedTuple
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from PIL.PngImagePlugin import PngInfo
 
-from popory_content.generate import run_claude_cli, model_for
+from popory_content.generate import run_claude_cli, model_for, effort_for
 from popory_content.hook_check import check_hook
 from popory_content.script_review import review_script
 from popory_content.subtitles import scene_offsets, Cue
@@ -122,7 +122,7 @@ def generate_scenes(*, topic: str, sources: list[dict[str, Any]], style_samples:
     # 엔딩 CTA 보장은 롱폼만 — 쇼츠는 60초 안에 CTA 를 넣지 않는다.
     parse = functools.partial(parse_video, ending_cta=(feature == "video_script"))
     return run_claude_cli(system_prompt=sp, user_msg=um, parse=parse, job_id=job_id,
-                          model=model_for(feature))
+                          model=model_for(feature), effort=effort_for(feature))
 
 
 _DYLD_MISSING = re.compile(r"Library not loaded:\s*(\S+)")

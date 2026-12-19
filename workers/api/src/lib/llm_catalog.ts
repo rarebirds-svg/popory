@@ -123,3 +123,14 @@ export function isModelAllowed(feature: string, modelId: string): boolean {
   if (!f || !provider) return false;
   return providersOf(f.service).includes(provider);
 }
+
+// claude CLI 의 --effort 값. 2026-12 기준 CLI(2.1.x) `claude --help` 의 목록 그대로다.
+// 설정이 없으면 --effort 를 넘기지 않아 CLI·모델 기본값으로 돈다. Gemini 모델에는 적용되지 않는다.
+export const EFFORTS: { id: string; label: string; note: string }[] = [
+  { id: "low", label: "low", note: "가장 빠르고 사용량이 적다 — 이진 판정(검수)에 적합" },
+  { id: "medium", label: "medium", note: "속도·품질 균형" },
+  { id: "high", label: "high", note: "깊게 생각한다 — 대본·본문처럼 품질이 중요한 곳" },
+  { id: "xhigh", label: "xhigh", note: "high 보다 더 깊게. 호출이 길어지고 사용량이 커진다" },
+  { id: "max", label: "max", note: "최대. 가장 느리고 사용량이 가장 크다" },
+];
+export const EFFORT_IDS = new Set(EFFORTS.map((e) => e.id));
