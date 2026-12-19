@@ -34,11 +34,15 @@ def _token() -> tuple[str, str] | None:
     return base.rstrip("/"), sign_for_portal(material, area=AREA, ttl_seconds=60)
 
 
-def resolve_model(feature: str, fallback: str) -> str:
-    """feature 에 설정된 모델. 조회 불가·미설정이면 fallback."""
+# claude CLI --effort 가 받는 값. 포털이 이미 거르지만 모르는 값이 새면 그 호출이 exit 1 로 죽는다.
+EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+def resolve_settings(feature: str, fallback: str) -> tuple[str, str | None]:
+    """(모델, 노력). 조회 불가·미설정이면 (fallback, None). 노력 None 은 --effort 를 넘기지 않는다는 뜻."""
     target = _token()
     if target is None:
-        return fallback
+        return fallback, None
     base, token = target
     try:
         resp = requests.get(
@@ -47,8 +51,24 @@ def resolve_model(feature: str, fallback: str) -> str:
             timeout=TIMEOUT_SECONDS,
         )
         if resp.status_code >= 400:
-            return fallback
-        model = resp.json().get("models", {}).get(feature)
+            return fallback, None
+        data = resp.json()
+        model = data.get("models", {}).get(feature)
+        effort = (data.get("efforts") or {}).get(feature)
     except Exception:
-        return fallback
-    return model if isinstance(model, str) and model else fallback
+        return fallback, None
+    model = model if isinstance(model, str) and model else fallback
+    return model, (effort if effort in EFFORT_LEVELS else None)
+
+
+def resolve_model(feature: str, fallback: str) -> str:
+    """feature 에 설정된 모델. 조회 불가·미설정이면 fallback."""
+    return resolve_settings(feature, fallback)[0]
+
+
+def claude_model_args(model: str, effort: str | None) -> list[str]:
+    """claude CLI 의 --model [--effort]. 노력은 Gemini 호출에는 쓰지 않는다(claude 경로에서만 부른다)."""
+    args = ["--model", model]
+    if effort in EFFORT_LEVELS:
+        args += ["--effort", effort]
+    return args

@@ -109,7 +109,7 @@ def test_backoff_respects_cap(harness, monkeypatch):
 def test_generate_youtube_post_wires_prompt_and_parser(monkeypatch):
     captured = {}
 
-    def fake_run(*, system_prompt, user_msg, parse, job_id, model):
+    def fake_run(*, system_prompt, user_msg, parse, job_id, model, effort=None):
         captured["system_prompt"] = system_prompt
         captured["user_msg"] = user_msg
         captured["parse"] = parse
@@ -294,3 +294,50 @@ def test_run_claude_cli_once_uses_resolved_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(g.subprocess, "run", fake)
     g.run_claude_cli_once(user_msg="hi", system_prompt="sys", job_id="j")
     assert fake.cmds[0][0] == str(native)
+
+
+def _capture_cmd(monkeypatch):
+    monkeypatch.setattr(generate.Path, "exists", lambda self: True)
+    seen: list = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(generate.subprocess, "run", fake_run)
+    return seen
+
+
+def test_effort_is_passed_to_cli_when_set(monkeypatch):
+    seen = _capture_cmd(monkeypatch)
+    run_claude_cli(system_prompt="s", user_msg="u", parse=lambda x: x, model="claude-opus-5-5", effort="high")
+    cmd = seen[0]
+    assert cmd[cmd.index("--model") + 1] == "claude-opus-5-5"
+    assert cmd[cmd.index("--effort") + 1] == "high"
+
+
+def test_no_effort_flag_by_default_or_for_unknown_value(monkeypatch):
+    seen = _capture_cmd(monkeypatch)
+    run_claude_cli(system_prompt="s", user_msg="u", parse=lambda x: x)
+    run_claude_cli(system_prompt="s", user_msg="u", parse=lambda x: x, effort="ultra")
+    assert all("--effort" not in c for c in seen)
+
+
+def test_effort_overrides_follow_portal_mapping():
+    generate.set_effort_overrides({"video_script": "high", "blog": "bogus"})
+    try:
+        assert generate.effort_for("video_script") == "high"
+        assert generate.effort_for("blog") is None      # 모르는 값은 버린다
+        assert generate.effort_for("translate") is None
+        generate.set_effort_overrides(None)
+        assert generate.effort_for("video_script") is None
+    finally:
+        generate.set_effort_overrides(None)
+
+
+def test_exit_error_names_model_and_effort(harness):
+    harness["install"]([(1, "", "boom")])
+    with pytest.raises(GenerateError) as ei:
+        run_claude_cli(system_prompt="s", user_msg="u", parse=lambda x: x, max_attempts=1,
+                       model="claude-haiku-5-5", effort="low")
+    assert "[claude-haiku-5-5 / effort=low]" in str(ei.value)

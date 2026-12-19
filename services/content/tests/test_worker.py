@@ -1034,3 +1034,14 @@ def test_safe_image_light_skips_review_only_without_people(monkeypatch):
     # 첫 장(light 아님)은 사람이 없어도 검수한다
     assert worker._safe_image(None, "an old library at dusk") == png
     assert len(reviewed) == 2
+
+
+def test_refresh_applies_efforts(monkeypatch, tmp_path):
+    _reset_models(monkeypatch, tmp_path)
+    worker.refresh_model_overrides(
+        _ModelClient({"models": {"video_script": "claude-opus-5-5"}, "efforts": {"video_script": "high"}}), force=True)
+    assert gen.effort_for("video_script") == "high"
+    # efforts 키가 없는 구 API 응답이면 전부 비운다(CLI 기본값).
+    worker.refresh_model_overrides(_ModelClient({"models": {}}), force=True)
+    assert gen.effort_for("video_script") is None
+    gen.set_model_overrides(None)

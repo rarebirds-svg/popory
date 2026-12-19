@@ -14,6 +14,18 @@ interface Item {
   published_at: number;
 }
 
+// 카테고리 한국어 이름. 목록에 없거나 실패하면 slug 를 그대로 쓴다.
+async function fetchCategoryName(slug: string): Promise<string> {
+  try {
+    const res = await fetch(`${API_BASE}/api/brief-categories`, { cache: "no-store" });
+    if (!res.ok) return slug;
+    const { items } = (await res.json()) as { items: { slug: string; name: string }[] };
+    return items.find((i) => i.slug === slug)?.name ?? slug;
+  } catch {
+    return slug;
+  }
+}
+
 async function fetchItems(area: string): Promise<Item[]> {
   try {
     const res = await fetch(`${API_BASE}/api/published_items?area=${area}&limit=50`, {
@@ -40,8 +52,12 @@ export default async function AreaListPage({
   params: Promise<{ area: string }>;
 }) {
   const { area } = await params;
-  const [items, user] = await Promise.all([fetchItems(area), getOptionalUser()]);
-  const categoryLabel = area.replace(/^brief-/, "");
+  const slug = area.replace(/^brief-/, "");
+  const [items, categoryLabel, user] = await Promise.all([
+    fetchItems(area),
+    area.startsWith("brief-") ? fetchCategoryName(slug) : Promise.resolve(slug),
+    getOptionalUser(),
+  ]);
 
   return (
     <>

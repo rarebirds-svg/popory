@@ -6,7 +6,7 @@ import re
 from functools import partial
 from typing import Callable
 
-from popory_content.generate import run_claude_cli, model_for, GenerateError
+from popory_content.generate import run_claude_cli, model_for, effort_for, GenerateError
 
 LANGS = ("en", "zh", "ja")
 
@@ -54,6 +54,6 @@ def translate_lines(ko_lines: list[str], langs=LANGS, *, job_id: str = "adhoc",
     try:
         return runner(system_prompt=_SYSTEM, user_msg=user_msg,
                       parse=_build_parse(len(ko_lines), langs), job_id=job_id,
-                      model=model_for("translate"))
+                      model=model_for("translate"), effort=effort_for("translate"))
     except GenerateError:
         return None

@@ -16,7 +16,7 @@ import os
 import re
 from typing import Any
 
-from popory_content.generate import run_claude_cli, model_for, GenerateError
+from popory_content.generate import run_claude_cli, model_for, effort_for, GenerateError
 from popory_content.seo_title import strip_prefix
 
 ENABLED = os.environ.get("POPORY_SEO_REVIEW", "1") != "0"
@@ -134,7 +134,7 @@ def _run(system_prompt: str, user_msg: str, revised_tag: re.Pattern, *, job_id: 
          runner) -> dict[str, Any] | None:
     try:
         return runner(system_prompt=system_prompt, user_msg=user_msg, parse=_parse(revised_tag),
-                      job_id=f"{job_id}_seo_review", model=MODEL_ENV or model_for("seo_review"),
+                      job_id=f"{job_id}_seo_review", model=MODEL_ENV or model_for("seo_review"), effort=effort_for("seo_review"),
                       timeout_seconds=TIMEOUT_SECONDS, max_attempts=MAX_ATTEMPTS,
                       allowed_tools=("WebSearch", "WebFetch"))
     except GenerateError as e:

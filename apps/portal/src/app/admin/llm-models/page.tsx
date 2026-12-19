@@ -2,12 +2,12 @@
 import { headers } from "next/headers";
 import { API_BASE } from "@/lib/env";
 import { saveModels } from "./actions";
-import { ModelForm, type CustomModelRule, type FeatureRow, type ModelOption, type ServiceGroup } from "./ModelForm";
+import { ModelForm, type CustomModelRule, type EffortOption, type FeatureRow, type ModelOption, type ServiceGroup } from "./ModelForm";
 
 export const dynamic = "force-dynamic";
 export const runtime = "edge";
 
-async function fetchConfig(): Promise<{ default_model: string; models: ModelOption[]; services: ServiceGroup[]; custom_model: CustomModelRule; features: FeatureRow[] }> {
+async function fetchConfig(): Promise<{ default_model: string; models: ModelOption[]; efforts: EffortOption[]; services: ServiceGroup[]; custom_model: CustomModelRule; features: FeatureRow[] }> {
   const cookie = (await headers()).get("cookie") ?? "";
   const res = await fetch(`${API_BASE}/api/admin/llm-models`, { headers: { cookie }, cache: "no-store" });
   if (!res.ok) throw new Error(`llm-models ${res.status}`);
@@ -15,9 +15,9 @@ async function fetchConfig(): Promise<{ default_model: string; models: ModelOpti
 }
 
 export default async function LlmModelsPage() {
-  const { default_model, models, services, custom_model, features } = await fetchConfig();
+  const { default_model, models, efforts, services, custom_model, features } = await fetchConfig();
   // 저장 후 서버 값이 바뀌면 폼을 리마운트해 useState 초기값을 다시 잡는다.
-  const signature = features.map((f) => `${f.key}=${f.model}`).join("|");
+  const signature = features.map((f) => `${f.key}=${f.model}/${f.effort ?? ""}`).join("|");
   return (
     <main>
       <h1 className="text-xl font-semibold">LLM 모델</h1>
@@ -34,10 +34,16 @@ export default async function LlmModelsPage() {
         새 모델이 나왔는데 목록에 없으면 <strong>직접 입력</strong> 을 골라 모델 id 를 그대로 적으면 됩니다 —
         배포를 기다릴 필요가 없습니다. 실재하지 않는 id 도 저장은 되니, 저장 후 해당 기능을 한 번 돌려 확인하세요.
       </p>
+      <p className="mt-1 text-sm text-popory-muted">
+        <strong>노력</strong> 은 claude CLI 의 <code className="font-mono text-xs">--effort</code> 로 넘어갑니다.
+        높을수록 깊게 생각하지만 호출이 길어지고 사용량을 더 씁니다. <strong>기본</strong> 이면 옵션을 넘기지 않습니다.
+        Gemini 모델에는 적용되지 않습니다.
+      </p>
       <ModelForm
         key={signature}
         features={features}
         models={models}
+        efforts={efforts}
         services={services}
         customModel={custom_model}
         action={saveModels}

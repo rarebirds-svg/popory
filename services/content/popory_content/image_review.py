@@ -11,7 +11,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from popory_content.generate import run_claude_cli, model_for
+from popory_content.generate import run_claude_cli, model_for, effort_for
 
 # 검수 on/off. 0 이면 항상 통과(비용·지연 회피용 비상 스위치).
 ENABLED = os.environ.get("POPORY_IMAGE_REVIEW", "1") != "0"
@@ -113,7 +113,7 @@ def review_image(png: bytes, job_id: str = "?") -> tuple[bool, str]:
             user_msg=f"다음 이미지를 검수하세요: {tmp}",
             parse=_parse,
             job_id=f"review-{job_id}",
-            model=MODEL_ENV or model_for("image_review"),
+            model=MODEL_ENV or model_for("image_review"), effort=effort_for("image_review"),
             timeout_seconds=TIMEOUT_SECONDS,
             max_attempts=MAX_ATTEMPTS,
             allowed_tools=("Read",),

@@ -55,6 +55,40 @@ def set_model_overrides(mapping: dict[str, str] | None) -> None:
         _MODEL_OVERRIDES.update({k: v for k, v in mapping.items() if isinstance(v, str) and v})
 
 
+# 기능키 → claude CLI --effort. 설정된 기능만 들어 있고, 없으면 --effort 를 넘기지 않는다.
+_EFFORT_OVERRIDES: dict[str, str] = {}
+# CLI 가 받는 값(claude --help). 포털이 이미 거르지만, 모르는 값이 새면 그 호출이 exit 1 로 죽는다.
+EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+def set_effort_overrides(mapping: dict[str, str] | None) -> None:
+    """포털에서 받은 기능별 노력으로 교체한다. None·빈 값이면 전부 비운다."""
+    _EFFORT_OVERRIDES.clear()
+    if mapping:
+        _EFFORT_OVERRIDES.update({k: v for k, v in mapping.items() if v in EFFORT_LEVELS})
+
+
+def effort_for(feature: str) -> str | None:
+    """기능에 쓸 노력. 설정이 없으면 None(CLI 기본값)."""
+    return _EFFORT_OVERRIDES.get(feature)
+
+
+def _model_args(model: str, effort: str | None) -> list[str]:
+    """--model [--effort]. 실제로 어떤 모델·노력으로 돌았는지 남기려고 로그도 여기서 쓴다."""
+    args = ["--model", model]
+    if effort in EFFORT_LEVELS:
+        args += ["--effort", effort]
+    return args
+
+
+def _log_call(job_id: str, model: str, effort: str | None) -> str:
+    """호출마다 실제 모델·노력을 stderr(launchd 로그)에 남기고, 오류 문구에 붙일 꼬리표를 돌려준다.
+    어드민 설정이 정말 먹었는지 확인할 유일한 실행 기록이다(2026-12-19 점검 때 이게 없었다)."""
+    tag = f"[{model} / effort={effort or 'default'}]"
+    print(f"[claude] job={job_id} {tag}", file=sys.stderr, flush=True)
+    return tag
+
+
 def model_for(feature: str) -> str:
     """기능에 쓸 모델. 설정이 없거나 못 읽었으면 기본값."""
     return _MODEL_OVERRIDES.get(feature) or DEFAULT_MODEL
@@ -119,7 +153,7 @@ def run_claude_cli(*, system_prompt: str, user_msg: str, parse: Callable[[str], 
                    job_id: str = "adhoc", model: str = DEFAULT_MODEL,
                    timeout_seconds: int | None = None, max_attempts: int | None = None,
                    allowed_tools: tuple[str, ...] = ("WebSearch", "WebFetch"),
-                   cwd: str | None = None) -> T:
+                   cwd: str | None = None, effort: str | None = None) -> T:
     """claude CLI 호출 → parse(stdout). 타임아웃·비제로종료·파싱실패에 재시도.
     경량 호출(번역 등)은 timeout_seconds·max_attempts·allowed_tools를 줄여 워커를 오래 막지 않게 한다.
     None이면 모듈 기본값(TIMEOUT_SECONDS·MAX_ATTEMPTS)을 호출 시점에 읽는다(런타임 변경 반영).
@@ -133,7 +167,8 @@ def run_claude_cli(*, system_prompt: str, user_msg: str, parse: Callable[[str], 
     claude_bin = resolve_claude_bin()
     sys_path = Path(f"/tmp/content_system_{job_id}.txt")
     sys_path.write_text(system_prompt, encoding="utf-8")
-    cmd = [claude_bin, "--print", "--model", model]
+    cmd = [claude_bin, "--print", *_model_args(model, effort)]
+    tag = _log_call(job_id, model, effort)
     if allowed_tools:
         cmd += ["--allowed-tools", *allowed_tools]
     cmd += ["--system-prompt-file", str(sys_path), "--output-format", "text"]
@@ -148,7 +183,7 @@ def run_claude_cli(*, system_prompt: str, user_msg: str, parse: Callable[[str], 
                 if not last:
                     wait = _retry_backoff(attempt); _log_retry(attempt, wait, f"timeout {timeout_seconds}s")
                     time.sleep(wait); continue
-                raise GenerateError(f"claude CLI timeout after {timeout_seconds}s (시도 {attempt})")
+                raise GenerateError(f"claude CLI timeout after {timeout_seconds}s {tag} (시도 {attempt})")
             if result.returncode != 0:
                 tail = ((result.stderr or "")[-300:] + " || stdout: " + (result.stdout or "")[-600:]).strip()
                 if is_usage_limit(tail):
@@ -158,7 +193,7 @@ def run_claude_cli(*, system_prompt: str, user_msg: str, parse: Callable[[str], 
                 if not last:
                     wait = _retry_backoff(attempt); _log_retry(attempt, wait, f"exit {result.returncode}")
                     time.sleep(wait); continue
-                raise GenerateError(f"claude CLI exit {result.returncode} (시도 {attempt}): {tail}")
+                raise GenerateError(f"claude CLI exit {result.returncode} {tag} (시도 {attempt}): {tail}")
             try:
                 # 인명 표기 교정은 parse 앞에 둔다 — 여기가 claude 출력이 지나는 유일한
                 # 길목이라 제목·대본·태그·설명이 한 번에 같은 표기로 맞춰진다.
@@ -179,7 +214,7 @@ def run_claude_cli(*, system_prompt: str, user_msg: str, parse: Callable[[str], 
 def run_claude_cli_once(*, user_msg: str, system_prompt: str | None = None, job_id: str = "adhoc",
                         model: str = DEFAULT_MODEL, timeout_seconds: int | None = None,
                         allowed_tools: tuple[str, ...] = (), cwd: str | None = None,
-                        resume: str | None = None) -> tuple[str, str]:
+                        resume: str | None = None, effort: str | None = None) -> tuple[str, str]:
     """claude CLI 를 **한 번만** 호출하고 (응답 텍스트, session_id) 를 돌려준다.
 
     run_claude_cli 와 다른 점 두 가지다. (1) 재시도하지 않는다. (2) `--output-format json` 으로
@@ -191,7 +226,8 @@ def run_claude_cli_once(*, user_msg: str, system_prompt: str | None = None, job_
     timeout_seconds = TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     claude_bin = resolve_claude_bin()
     sys_path: Path | None = None
-    cmd = [claude_bin, "--print", "--model", model]
+    cmd = [claude_bin, "--print", *_model_args(model, effort)]
+    tag = _log_call(job_id, model, effort)
     if allowed_tools:
         cmd += ["--allowed-tools", *allowed_tools]
     if resume:
@@ -207,13 +243,13 @@ def run_claude_cli_once(*, user_msg: str, system_prompt: str | None = None, job_
             r = subprocess.run(cmd, input=user_msg, capture_output=True, text=True,
                                timeout=timeout_seconds, cwd=run_cwd)
         except subprocess.TimeoutExpired:
-            raise GenerateError(f"claude CLI timeout after {timeout_seconds}s")
+            raise GenerateError(f"claude CLI timeout after {timeout_seconds}s {tag}")
         if r.returncode != 0:
             tail = ((r.stderr or "")[-300:] + " || stdout: " + (r.stdout or "")[-600:]).strip()
             if is_usage_limit(tail):
                 note_usage_limit()
                 raise GenerateError(f"claude CLI 사용량 한도: {tail}")
-            raise GenerateError(f"claude CLI exit {r.returncode}: {tail}")
+            raise GenerateError(f"claude CLI exit {r.returncode} {tag}: {tail}")
     finally:
         if sys_path is not None:
             sys_path.unlink(missing_ok=True)
@@ -232,7 +268,7 @@ def generate(*, topic: str, sources: list[dict[str, Any]], style_samples: list[s
     um = build_user_message(topic, sources)
     try:
         return run_claude_cli(system_prompt=sp, user_msg=um, parse=parse_generation, job_id=job_id,
-                              model=model or model_for("blog"))
+                              model=model or model_for("blog"), effort=effort_for("blog"))
     except ContractError as e:  # 방어적: run_claude_cli 가 이미 GenerateError 로 감쌈
         raise GenerateError(str(e)) from e
 
@@ -243,7 +279,7 @@ def generate_youtube_post(*, topic: str, model: str | None = None,
     um = build_youtube_post_user_message(topic)
     try:
         return run_claude_cli(system_prompt=sp, user_msg=um, parse=parse_youtube_post, job_id=job_id,
-                              model=model or model_for("youtube_post"))
+                              model=model or model_for("youtube_post"), effort=effort_for("youtube_post"))
     except ContractError as e:  # 방어적: run_claude_cli 가 이미 GenerateError 로 감쌈
         raise GenerateError(str(e)) from e
 
@@ -254,4 +290,4 @@ def generate_reply(*, comment_text: str, topic: str, model: str | None = None,
     sp = build_reply_system_prompt()
     um = build_reply_user_message(comment_text, topic)
     return run_claude_cli(system_prompt=sp, user_msg=um, parse=parse_reply, job_id=job_id,
-                          model=model or model_for("reply"), timeout_seconds=180, allowed_tools=())
+                          model=model or model_for("reply"), effort=effort_for("reply"), timeout_seconds=180, allowed_tools=())
