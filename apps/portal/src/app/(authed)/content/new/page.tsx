@@ -35,7 +35,7 @@ export default async function NewJobPage({ searchParams }: { searchParams: Promi
 
   return (
     <div>
-      <Header email={user.email} role={user.role} apiBase={API_BASE} />
+      <Header email={user.email} role={user.role} apiBase={API_BASE} current="content" />
       <main className="mx-auto max-w-2xl px-4 py-10">
         <Kicker>새 콘텐츠</Kicker>
         <h1 className="mt-3 font-serif text-3xl font-semibold tracking-tight text-popory-fg">컨텐츠 만들기</h1>

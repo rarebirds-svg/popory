@@ -20,7 +20,7 @@ export default async function PublishSettingsPage() {
 
   return (
     <div>
-      <Header email={user.email} role={user.role} apiBase={API_BASE} />
+      <Header email={user.email} role={user.role} apiBase={API_BASE} current="content" />
       <main className="mx-auto max-w-2xl px-4 py-10">
         <Kicker>비공개 발행</Kicker>
         <h1 className="mt-3 font-serif text-3xl font-semibold tracking-tight text-popory-fg">블로그·커뮤니티 등록 설정</h1>

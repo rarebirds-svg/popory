@@ -1,10 +1,10 @@
 // popory 일일 브리핑 통합 피드 페이지. 로그인 사용자에게 구독 주제만 표시.
 import { headers } from "next/headers";
-import { Kicker } from "@popory/ui";
+import { Header, Kicker } from "@popory/ui";
 import { API_BASE } from "@/lib/env";
+import { getOptionalUser } from "@/lib/session";
 import { FilterChips, type CategoryMeta } from "./FilterChips";
 import { FeedList, type FeedItem } from "./FeedList";
-import { SiteHeader } from "../SiteHeader";
 
 export const dynamic = "force-dynamic";
 export const runtime = "edge";
@@ -60,9 +60,10 @@ export default async function BriefFeedPage({
   const { cat } = await searchParams;
   const cookie = (await headers()).get("cookie") ?? "";
 
-  const [cats, prefs] = await Promise.all([
+  const [cats, prefs, user] = await Promise.all([
     fetchCategories(),
     fetchPreferences(cookie),
+    getOptionalUser(),
   ]);
 
   const subscribedAreas = prefs?.subscribed_areas ?? [];
@@ -109,7 +110,7 @@ export default async function BriefFeedPage({
 
   return (
     <>
-      <SiteHeader showFeedLink={false} />
+      <Header email={user?.email} role={user?.role} apiBase={API_BASE} current="brief" />
       <main className="mx-auto max-w-3xl px-4 py-10">
         <Kicker>Daily Briefings</Kicker>
       <h1 className="mt-3 font-serif text-3xl font-semibold tracking-tight text-popory-fg">

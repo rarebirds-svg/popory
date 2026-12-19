@@ -1,8 +1,8 @@
 // 영역별 발행물 목록 페이지.
 import Link from "next/link";
-import { Kicker } from "@popory/ui";
+import { Header, Kicker } from "@popory/ui";
 import { API_BASE } from "@/lib/env";
-import { SiteHeader } from "../SiteHeader";
+import { getOptionalUser } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 export const runtime = "edge";
@@ -53,14 +53,15 @@ export default async function AreaListPage({
 }) {
   const { area } = await params;
   const slug = area.replace(/^brief-/, "");
-  const [items, categoryLabel] = await Promise.all([
+  const [items, categoryLabel, user] = await Promise.all([
     fetchItems(area),
     area.startsWith("brief-") ? fetchCategoryName(slug) : Promise.resolve(slug),
+    getOptionalUser(),
   ]);
 
   return (
     <>
-    <SiteHeader />
+    <Header email={user?.email} role={user?.role} apiBase={API_BASE} current="brief" />
     <main className="mx-auto max-w-3xl px-4 py-10">
       <Kicker>{categoryLabel}</Kicker>
       <h1 className="mt-3 font-serif text-3xl font-semibold tracking-tight text-popory-fg">

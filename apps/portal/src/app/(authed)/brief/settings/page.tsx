@@ -1,7 +1,9 @@
 // 브리핑 개인화 설정 페이지 — 카테고리 구독 ON/OFF + 커스텀 주제 관리
 import Link from "next/link";
 import { headers } from "next/headers";
+import { Header } from "@popory/ui";
 import { API_BASE } from "@/lib/env";
+import { getOptionalUser } from "@/lib/session";
 import { CategoryToggles, type CategoryMeta } from "./CategoryToggles";
 import { CustomTopics } from "./CustomTopics";
 
@@ -35,7 +37,7 @@ async function fetchPreferences(cookie: string) {
 
 export default async function BriefSettingsPage() {
   const cookie = (await headers()).get("cookie") ?? "";
-  const [cats, prefs] = await Promise.all([fetchCategories(), fetchPreferences(cookie)]);
+  const [cats, prefs, user] = await Promise.all([fetchCategories(), fetchPreferences(cookie), getOptionalUser()]);
 
   const sortedCats = [
     ...CATEGORY_ORDER.filter((slug) => cats.some((c) => c.slug === slug)),
@@ -51,6 +53,8 @@ export default async function BriefSettingsPage() {
   );
 
   return (
+    <>
+    <Header email={user?.email} role={user?.role} apiBase={API_BASE} current="brief" />
     <main className="mx-auto max-w-xl px-4 py-10">
       <Link
         href="/p/brief"
@@ -72,5 +76,6 @@ export default async function BriefSettingsPage() {
         <CustomTopics initialTopics={prefs.custom_topics} />
       </section>
     </main>
+    </>
   );
 }

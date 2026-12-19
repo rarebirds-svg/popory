@@ -49,7 +49,7 @@ export default async function CategoryDetail({ params }: { params: Promise<{ id:
 
   return (
     <div>
-      <Header email={user.email} role={user.role} apiBase={API_BASE} />
+      <Header email={user.email} role={user.role} apiBase={API_BASE} current="content" />
       <main className="mx-auto max-w-3xl px-4 py-10">
         <Link href="/content" className="text-sm text-popory-muted hover:text-popory-fg">← 카테고리</Link>
         <div className="mt-3 flex items-center justify-between">
