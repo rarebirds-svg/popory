@@ -604,3 +604,23 @@ def test_stretch_pauses_only_lengthens_short_breaths():
     assert max(abs(x) for x in s[int(1.6 * rate):int(2.4 * rate)]) > 1000     # 뒤 문장은 그대로 밀려났다
     same, same_cuts = g.stretch_pauses(a.tobytes(), rate, cuts, 0.0)
     assert same == a.tobytes() and same_cuts == cuts                          # 0 이면 손대지 않는다
+
+
+def _plain_speech(sec, rate=24000):
+    import math
+    from array import array
+    return array("h", (int(8000 * math.sin(2 * math.pi * 220 * t / rate)) for t in range(int(rate * sec)))).tobytes()
+
+
+def test_extra_speech_flags_only_long_and_slow_responses():
+    rate = 24000
+    # 쇼츠 정상(450자, 9.4자/초 — 평소보다 느리지만 몇 초만 남는다) → 통과
+    assert g.extra_speech(_plain_speech(48.0), rate, 450) is None
+    # 쇼츠에 지시문 40초가 붙음(450자, 88초) → 걸림
+    hit = g.extra_speech(_plain_speech(88.0), rate, 450)
+    assert hit and hit["excess_s"] > 40 and hit["cps"] < 6
+    # 긴 묶음 정상(3000자, 10.5자/초 — 13초 남지만 거의 평소 속도) → 통과
+    assert g.extra_speech(_plain_speech(3000 / 10.5), rate, 3000) is None
+    # 긴 묶음에 지시문 40초(3000자, 272+40초 → 9.6자/초) → 걸림
+    assert g.extra_speech(_plain_speech(3000 / 11.0 + 40), rate, 3000)
+    assert g.extra_speech(b"", rate, 10) is None

@@ -1521,8 +1521,20 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
 
     def synth(grp: list[int]) -> tuple[bytes, int]:
         nonlocal requests_made
-        pcm, rate = gemini_tts.synthesize_scene("\n\n".join(texts[i] for i in grp), voice, **(request or {}))
-        requests_made += 1
+        chars = sum(sum(weights[i]) for i in grp)
+        for attempt in range(gemini_tts.NOTES_READ_RETRIES + 1):
+            pcm, rate = gemini_tts.synthesize_scene("\n\n".join(texts[i] for i in grp), voice, **(request or {}))
+            requests_made += 1
+            # 모델이 연출 지시문까지 읽었거나 없는 말을 붙였다 — 정렬은 이걸 문장으로 착각해 자막을 밀어 버리므로
+            # 이 응답은 쓰지 않고 다시 받는다(meta.tts.extra_speech 에 남긴다).
+            extra = gemini_tts.extra_speech(pcm, rate, chars)
+            if extra is None:
+                break
+            tts_stats.setdefault("extra_speech", []).append({"scenes": [grp[0], grp[-1]], **extra})
+        else:
+            raise gemini_tts.GeminiTTSError(
+                f"대본에 없는 말이 계속 섞임(장면 {grp[0]}~{grp[-1]}, {gemini_tts.NOTES_READ_RETRIES + 1}회) — "
+                "연출 지시문을 읽었을 수 있다")
         # 응답 원본을 남긴다 — 모델의 자연 숨 길이·장면별 목소리를 나중에 요청 없이 다시 잴 수 있게(작업 폴더라 곧 지워진다)
         try:
             gemini_tts.write_wav(pcm, rate, work / f"gemini_req_{requests_made}.wav")
@@ -1782,6 +1794,8 @@ def tts_meta(voice: str, stats: "dict[str, Any]") -> dict[str, Any]:
         meta["sync"] = stats["sync"]
     if stats.get("align"):
         meta["align"] = stats["align"]
+    if stats.get("extra_speech"):
+        meta["extra_speech"] = stats["extra_speech"]   # 버리고 다시 받은 응답(지시문 낭독 의심)
     if gemini:
         # 어떤 방식으로 만든 영상인지 — 방식(요청 형식·자연 호흡)을 바꾼 경계에서 영상끼리 견줄 수 있게 남긴다.
         meta["request_format"] = gemini_tts.REQUEST_FORMAT
