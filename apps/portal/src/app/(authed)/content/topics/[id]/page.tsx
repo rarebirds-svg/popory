@@ -215,7 +215,7 @@ export default async function TopicDetailPage({ params }: { params: Promise<{ id
     <div>
       <Header email={user.email} role={user.role} apiBase={API_BASE} current="content" />
       <main className="mx-auto max-w-3xl px-4 py-10">
-        <Kicker>컨텐츠 주제</Kicker>
+        <Kicker>콘텐츠 주제</Kicker>
         <div className="mt-3 flex items-baseline gap-3">
           <h1 className="font-serif text-2xl font-semibold tracking-tight text-popory-fg">{topic.topic}</h1>
           <Link href="/content" className="ml-auto text-sm text-popory-muted hover:text-popory-fg">← 목록</Link>
@@ -224,7 +224,7 @@ export default async function TopicDetailPage({ params }: { params: Promise<{ id
         <TopicAutoRefresh active={hasActive} />
 
         {/* 콘텐츠 우선: 유형별 상태를 클릭 없이 한눈에 */}
-        <h2 className="mt-8 text-sm font-semibold text-popory-fg">컨텐츠</h2>
+        <h2 className="mt-8 text-sm font-semibold text-popory-fg">콘텐츠</h2>
         <div className="mt-3 grid gap-4 sm:grid-cols-2">
           {mainJobs.map((job) => <JobCard key={job.id} job={job} />)}
         </div>

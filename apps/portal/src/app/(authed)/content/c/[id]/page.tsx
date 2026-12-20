@@ -72,7 +72,7 @@ export default async function CategoryDetail({ params }: { params: Promise<{ id:
                 <span className="ml-auto"><BulkAddRecommendations categoryId={id} /></span>
               </div>
               {recommendations.length === 0 ? (
-                <p className="mt-4 text-sm text-popory-muted">아직 추천 컨텐츠가 없습니다.</p>
+                <p className="mt-4 text-sm text-popory-muted">아직 추천 콘텐츠가 없습니다.</p>
               ) : (
                 <ul className="mt-4 divide-y divide-popory-border">
                   {recommendations.map((r) => (

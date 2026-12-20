@@ -28,7 +28,7 @@ export default async function ContentHome() {
       <main className="mx-auto max-w-3xl px-4 py-10">
         <Kicker>콘텐츠 스튜디오</Kicker>
         <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <h1 className="font-serif text-3xl font-semibold tracking-tight text-popory-fg">내 컨텐츠</h1>
+          <h1 className="font-serif text-3xl font-semibold tracking-tight text-popory-fg">내 콘텐츠</h1>
           <div className="flex items-center gap-2">
             <CreateCategory />
             <Link href="/content/new" className="rounded-md bg-popory-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90">+ 새 콘텐츠</Link>

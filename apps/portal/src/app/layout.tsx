@@ -18,7 +18,8 @@ import "@fontsource/noto-sans-kr/700.css";
 import "./globals.css";
 import type { ReactNode } from "react";
 
-export const metadata = { title: "popory family" };
+// 탭 제목은 "화면 이름 · popory" 형식으로 통일한다. 각 영역 레이아웃·페이지가 title 만 정한다.
+export const metadata = { title: { default: "popory", template: "%s · popory" } };
 export const runtime = "edge";
 
 export default function RootLayout({ children }: { children: ReactNode }) {

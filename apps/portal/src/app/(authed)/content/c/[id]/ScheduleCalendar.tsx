@@ -127,7 +127,7 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
       const res = await fetch(`${API_BASE}/api/content/schedules${path}`, {
         credentials: "include", headers: { "content-type": "application/json" }, ...init,
       });
-      if (res.status === 409) { setErr("이미 예약했거나 등록한 컨텐츠예요. 중복 예약은 할 수 없어요."); return false; }
+      if (res.status === 409) { setErr("이미 예약했거나 등록한 콘텐츠예요. 중복 예약은 할 수 없어요."); return false; }
       if (!res.ok) { setErr(`저장하지 못했습니다 (${res.status})`); return false; }
       return true;
     } catch {
@@ -236,13 +236,13 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             maxLength={200}
-            placeholder="직접 입력하거나 아래 추천 컨텐츠에서 고르세요"
+            placeholder="직접 입력하거나 아래 추천 콘텐츠에서 고르세요"
             className="w-full rounded-md border border-popory-border bg-popory-bg px-3 py-2.5 text-base text-popory-fg"
           />
           {suggestions.length > 0 && (
             <div className="mt-3 rounded-md border border-popory-border bg-popory-bg">
               <div className="flex items-center gap-3 border-b border-popory-border px-3 py-2">
-                <span className="text-xs font-semibold text-popory-muted">추천 컨텐츠 {suggestions.length} <span className="font-normal">· 예약·등록한 것은 빠져요</span></span>
+                <span className="text-xs font-semibold text-popory-muted">추천 콘텐츠 {suggestions.length} <span className="font-normal">· 예약·등록한 것은 빠져요</span></span>
                 {suggestions.length > 6 && (
                   <input
                     value={query}
@@ -281,7 +281,7 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
 
         {/* ② 만들 컨텐츠 */}
         <div>
-          <p className="mb-2 text-sm font-semibold text-popory-fg"><span className="text-popory-accent">2</span> · 만들 컨텐츠 <span className="font-normal text-popory-muted">({platforms.length}개 선택)</span></p>
+          <p className="mb-2 text-sm font-semibold text-popory-fg"><span className="text-popory-accent">2</span> · 만들 콘텐츠 <span className="font-normal text-popory-muted">({platforms.length}개 선택)</span></p>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             {PLATFORMS.map((p) => {
               const on = platforms.includes(p.key);
@@ -316,14 +316,14 @@ export function ScheduleCalendar({ categoryId, initialMonth, initialSchedules, t
           disabled={busy || !title.trim() || platforms.length === 0}
           className="w-full rounded-md bg-popory-accent px-4 py-3 text-sm font-semibold text-white hover:opacity-90 disabled:opacity-40"
         >
-          {!title.trim() ? "주제를 입력하거나 골라 주세요" : platforms.length === 0 ? "만들 컨텐츠를 하나 이상 골라 주세요" : `${dayLabel(selected)}에 예약하기`}
+          {!title.trim() ? "주제를 입력하거나 골라 주세요" : platforms.length === 0 ? "만들 콘텐츠를 하나 이상 골라 주세요" : `${dayLabel(selected)}에 예약하기`}
         </button>
       </form>
 
       {/* 이 달의 예약 목록 */}
       {err && <p className="mt-4 text-sm text-red-600">{err}</p>}
       {listDates.length === 0 ? (
-        <p className="mt-5 text-sm text-popory-muted">이 달에 예약된 컨텐츠가 없습니다. 달력에서 날짜를 골라 추가해 보세요.</p>
+        <p className="mt-5 text-sm text-popory-muted">이 달에 예약된 콘텐츠가 없습니다. 달력에서 날짜를 골라 추가해 보세요.</p>
       ) : (
         <ul className="mt-5 space-y-4">
           {listDates.map((date) => (
