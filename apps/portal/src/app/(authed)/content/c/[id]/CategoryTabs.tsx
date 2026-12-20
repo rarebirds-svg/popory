@@ -20,10 +20,10 @@ export function CategoryTabs({ publishedCount, publishedHasMore, recommendedCoun
   const [tab, setTab] = useState<Tab>("published");
   // 발행 쪽은 첫 페이지만 세어 실제 총계가 아니다. '20+' 로 더 있다는 것만 알린다.
   const tabs: { key: Tab; label: string; count: string }[] = [
-    { key: "published", label: "발행 컨텐츠", count: `${publishedCount}${publishedHasMore ? "+" : ""}` },
-    { key: "recommended", label: "추천 컨텐츠", count: `${recommendedCount}` },
+    { key: "published", label: "발행 콘텐츠", count: `${publishedCount}${publishedHasMore ? "+" : ""}` },
+    { key: "recommended", label: "추천 콘텐츠", count: `${recommendedCount}` },
     // 예약은 이번 달 '예정' 건수만 센다.
-    { key: "scheduled", label: "예약 컨텐츠", count: `${scheduledCount}` },
+    { key: "scheduled", label: "예약 콘텐츠", count: `${scheduledCount}` },
   ];
 
   return (

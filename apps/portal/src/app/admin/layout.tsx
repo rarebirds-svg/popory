@@ -6,6 +6,8 @@ import { getCurrentUser } from "@/lib/session";
 import { API_BASE } from "@/lib/env";
 import { AdminTabs } from "./_components/AdminTabs";
 
+export const metadata = { title: "어드민" };
+
 export default async function AdminLayout({ children }: { children: ReactNode }) {
   const user = await getCurrentUser();
   if (!user) redirect("/");

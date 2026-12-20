@@ -5,6 +5,8 @@ import { getCurrentUser } from "@/lib/session";
 import { API_BASE } from "@/lib/env";
 import { TodayLabel } from "./TodayLabel";
 
+export const metadata = { title: "대시보드" };
+
 type AreaCard = { key: string; label: string; desc: string; href: (apiBase: string) => string; external?: boolean };
 
 const AREAS: AreaCard[] = [

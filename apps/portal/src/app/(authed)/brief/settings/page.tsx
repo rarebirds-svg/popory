@@ -9,6 +9,7 @@ import { CustomTopics } from "./CustomTopics";
 
 export const dynamic = "force-dynamic";
 export const runtime = "edge";
+export const metadata = { title: "브리핑 설정" };
 
 // 알려진 슬러그의 표시 순서만 정한다. 토글 목록 자체는 /api/brief-categories 동적 목록이
 // 기준이라 새 카테고리가 코드 수정 없이 노출된다 (목록에 없는 슬러그는 뒤에 붙는다).
