@@ -1963,3 +1963,44 @@ def test_render_card_does_not_sharpen_reused_background_twice(tmp_path, monkeypa
     _render_card("", "", again, bg_image_bytes=first.read_bytes(), canvas=(1920, 1280), scrim=False)
     expected = _video._cover(saved.convert("RGB"), 1920, 1280)     # 선명화 없이 크기만 다시 맞춘 것
     assert _Image.open(again).convert("RGB").tobytes() == expected.tobytes()
+
+
+def test_render_video_gemini_discards_response_with_extra_speech(monkeypatch, tmp_path):
+    # 2026-12-18·19: 모델이 영어 연출 지시문까지 읽어 영상 맨 앞에 영어 약 40초가 붙고 자막이 밀렸다.
+    from popory_content import video, gemini_tts
+    _gemini_stub(monkeypatch, tmp_path, video, gemini_tts)
+    calls = []
+    good = _fake_gemini([])
+
+    def synth(text, voice):
+        calls.append(text)
+        pcm, rate = good(text, voice)
+        if len(calls) == 1:                         # 첫 응답만 대본 앞에 40초짜리 말이 붙었다
+            return _pcm_with_pauses(parts=(40.0,)) + pcm, rate
+        return pcm, rate
+
+    monkeypatch.setattr(gemini_tts, "synthesize_scene", synth)
+    stats = {}
+    scenes = [{"caption": "a", "narration": "첫 문장입니다. 두 번째 문장이죠."},
+              {"caption": "b", "narration": "다음 장면 첫 문장. 그리고 끝 문장."}]
+    video.render_video(scenes, job_id="gemini_extra", voice="gemini-3.8-flash-tts/Iapetus", tts_stats=stats)
+    assert len(calls) == 2 and stats["gemini_requests"] == 2
+    assert "engine_fallback" not in stats and stats["used_voice"].startswith("gemini-")
+    assert stats["extra_speech"][0]["scenes"] == [0, 1] and stats["extra_speech"][0]["excess_s"] > 30
+    meta = video.tts_meta("gemini-3.8-flash-tts/Iapetus", stats)
+    assert meta["extra_speech"] == stats["extra_speech"]
+
+
+def test_render_video_gemini_extra_speech_every_time_falls_back(monkeypatch, tmp_path):
+    from popory_content import video, gemini_tts
+    from popory_content.options import FALLBACK_VOICE
+    _gemini_stub(monkeypatch, tmp_path, video, gemini_tts)
+    calls = []
+    monkeypatch.setattr(gemini_tts, "synthesize_scene",
+                        lambda text, voice: calls.append(text) or (_pcm_with_pauses(parts=(40.0,)), 24000))
+    monkeypatch.setattr(video, "synthesize", lambda text, voice=None: b"AUDIO")
+    stats = {}
+    video.render_video([{"caption": "a", "narration": "하나입니다."}, {"caption": "b", "narration": "둘입니다."}],
+                       job_id="gemini_extra_fail", voice="gemini-3.8-flash-tts/Iapetus", tts_stats=stats)
+    assert len(calls) == gemini_tts.NOTES_READ_RETRIES + 1
+    assert stats["used_voice"] == FALLBACK_VOICE and "대본에 없는 말" in stats["engine_fallback"]

@@ -455,6 +455,19 @@ SUSPECT_RATIO = (0.65, 1.5)
 MIN_CHECK_CHARS = 10    # 이보다 짧은 문장은 원래 말빠르기가 들쭉날쭉해 판정에서 뺀다
 MIN_SENTENCE_S = 0.5    # 아무리 짧은 문장("네.")도 이만큼은 걸린다 — 글자 수 비례 예상의 바닥
 
+# 지시문 낭독 감지. notes 형식은 영어 연출 지시문(STYLE, 약 94단어)을 대본과 한 텍스트로 보내는데, 모델이 가끔 그
+# 지시문까지 소리 내 읽는다(2026-12-18·19 롱폼·쇼츠 4편, 영상 맨 앞에 영어 약 35~45초). 문장 정렬·말빠르기 검사는
+# 주변 문장과 비교하므로, 덧붙은 소리가 여러 장면에 퍼지면 못 잡는다. 그래서 요청 하나의 실제 발화 길이를 이 목소리의
+# 평소 속도로 어림한 길이와 비교한다. 두 조건을 같이 본다 — 남는 발화가 EXCESS_S 초를 넘고(짧은 쇼츠의 느린 낭독은
+# 몇 초만 남는다) 말빠르기가 평소의 SLOW_RATIO 아래일 때(긴 묶음은 조금만 느려도 초 단위로는 많이 남는다).
+# 2026-12-05~19 기록(장면 발화 기준 글자/초): 롱폼 정상 10.4~11.9, 쇼츠 정상 9.3~10.9 / 문제 롱폼 앞 묶음 9.7~9.9,
+# 문제 쇼츠 6.0~6.4, 문제 단일 장면 4.4~5.8.
+REF_CPS = float(os.environ.get("POPORY_GEMINI_TTS_REF_CPS", "11.0"))
+NOTES_READ_EXCESS_S = float(os.environ.get("POPORY_GEMINI_TTS_EXCESS_S", "20"))
+NOTES_READ_SLOW_RATIO = float(os.environ.get("POPORY_GEMINI_TTS_SLOW_RATIO", "0.92"))
+# 지시문을 읽은 것으로 보이는 응답을 버리고 다시 받는 횟수. 다 실패하면 GeminiTTSError(호출측이 영상 전체를 폴백).
+NOTES_READ_RETRIES = int(os.environ.get("POPORY_GEMINI_TTS_EXTRA_RETRIES", "2"))
+
 
 def _quiet_frames(samples: array, rate: int) -> tuple[list[bool], int]:
     """10ms 프레임별 무음 여부(RMS 가 임계값 아래)와 프레임 길이(샘플)."""
@@ -655,6 +668,28 @@ def _cut(samples: array, gain: float, a: int, b: int, rate: int) -> bytes:
 def _plausible(ratios: list[float], weights: list[int], bounds: tuple[float, float]) -> bool:
     lo, hi = bounds
     return all(lo <= r <= hi or w < MIN_CHECK_CHARS for r, w in zip(ratios, weights))
+
+
+def speech_seconds(pcm: bytes, rate: int) -> float:
+    """무음이 아닌 10ms 프레임의 합(초) — voice_profile 의 speech_s 와 같은 잣대."""
+    samples = array("h")
+    samples.frombytes(pcm[: len(pcm) // 2 * 2])
+    if not samples:
+        return 0.0
+    flags, _ = _quiet_frames(samples, rate)
+    return sum(1 for q in flags if not q) * FRAME_MS / 1000
+
+
+def extra_speech(pcm: bytes, rate: int, chars: int) -> "dict | None":
+    """요청 하나의 발화가 대본보다 눈에 띄게 길면(지시문을 읽었거나 없는 말을 붙였다) {초, 글자/초, 남는 초}, 아니면 None."""
+    sec = speech_seconds(pcm, rate)
+    if sec <= 0 or chars <= 0:
+        return None
+    cps = chars / sec
+    excess = sec - chars / REF_CPS
+    if excess > NOTES_READ_EXCESS_S and cps < REF_CPS * NOTES_READ_SLOW_RATIO:
+        return {"speech_s": round(sec, 1), "cps": round(cps, 2), "excess_s": round(excess, 1)}
+    return None
 
 
 def split_sentences(pcm: bytes, rate: int, weights: list[int],
