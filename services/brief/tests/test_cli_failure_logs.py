@@ -344,6 +344,7 @@ def test_generate_usage_limit(monkeypatch):
 
 def test_generate_missing_tags(monkeypatch):
     rec = _patch(monkeypatch, generate_brief)
+    monkeypatch.setenv("BRIEF_FORMAT_RETRIES", "0")
     monkeypatch.setattr(generate_brief, "CLAUDE_BIN", sys.executable)
     monkeypatch.setattr(generate_brief.subprocess, "run",
                         lambda *a, **k: _Completed(0, stdout="태그 없는 응답"))
@@ -357,8 +358,56 @@ def test_generate_missing_tags(monkeypatch):
     assert r["status"] == "parse_fail"
 
 
+def test_generate_missing_tags_retries_in_fresh_session(monkeypatch):
+    """태그 없는 중간 보고(2026-12-19 PICK 5)는 새 claude 세션으로 한 번 더 쓴다."""
+    rec = _patch(monkeypatch, generate_brief)
+    monkeypatch.delenv("BRIEF_FORMAT_RETRIES", raising=False)
+    monkeypatch.setenv("BRIEF_LINK_CHECK", "off")
+    monkeypatch.setattr(generate_brief, "CLAUDE_BIN", sys.executable)
+    inputs = []
+    outs = iter([_Completed(0, stdout="새 세션에서 다시 실행해 주세요."),
+                 _Completed(0, stdout=_TAGGED_OK)])
+
+    def _run(*a, **k):
+        inputs.append(k.get("input", ""))
+        return next(outs)
+    monkeypatch.setattr(generate_brief.subprocess, "run", _run)
+    _gen_argv(monkeypatch)
+
+    generate_brief.main()   # SystemExit 없이 끝난다
+
+    assert len(inputs) == 2
+    assert "[재시도 안내]" not in inputs[0]
+    assert "[재시도 안내]" in inputs[1]
+    statuses = [c[1]["status"] for c in rec.calls]
+    assert "parse_retry" in statuses and "ok" in statuses
+    assert "parse_fail" not in statuses
+    assert not is_failure("parse_retry")   # 복구된 재시도는 헬스체크 경보가 아니다
+
+
+def test_generate_missing_tags_twice_still_parse_fail(monkeypatch):
+    rec = _patch(monkeypatch, generate_brief)
+    monkeypatch.delenv("BRIEF_FORMAT_RETRIES", raising=False)
+    monkeypatch.setattr(generate_brief, "CLAUDE_BIN", sys.executable)
+    calls = []
+
+    def _run(*a, **k):
+        calls.append(1)
+        return _Completed(0, stdout="태그 없는 응답")
+    monkeypatch.setattr(generate_brief.subprocess, "run", _run)
+    _gen_argv(monkeypatch)
+
+    with pytest.raises(SystemExit) as e:
+        generate_brief.main()
+
+    assert e.value.code == 4
+    assert len(calls) == 2
+    assert [c[1]["status"] for c in rec.calls] == ["parse_retry", "parse_fail"]
+
+
 def test_generate_bad_meta_json(monkeypatch):
     rec = _patch(monkeypatch, generate_brief)
+    monkeypatch.setenv("BRIEF_FORMAT_RETRIES", "0")
     monkeypatch.setattr(generate_brief, "CLAUDE_BIN", sys.executable)
     out = "<body_markdown>본문</body_markdown><meta_json>{not json}</meta_json>"
     monkeypatch.setattr(generate_brief.subprocess, "run",

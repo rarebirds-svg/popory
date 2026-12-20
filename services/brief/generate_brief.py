@@ -153,6 +153,38 @@ def _parse_or_exit(text: str, provider: str, category: str, date_str: str,
         sys.exit(4)
 
 
+_FORMAT_RETRY_NOTE = (
+    "\n\n[재시도 안내] 직전 실행이 태그 없는 중간 보고로 끝나 발행되지 못했습니다. "
+    "확인하지 못한 링크는 쓰지 말고, 확인된 기사만으로 완성본을 쓰세요. "
+    "응답은 반드시 <body_markdown>...</body_markdown> 과 <meta_json>...</meta_json> 두 태그로 끝내야 합니다."
+)
+
+
+def _claude_with_format_retry(*, model: str, system_text: str, user_msg: str,
+                              category: str, date_str: str, backoff: list[int]) -> tuple[str, dict]:
+    """claude 응답이 태그 없이 끝나면 새 세션으로 다시 쓴다(BRIEF_FORMAT_RETRIES, 기본 1회).
+
+    2026-12-19 PICK 5: 모델이 링크 확인 실패를 이유로 "새 세션에서 다시 실행해 달라" 는 중간 보고만
+    남겨 parse_fail(exit 4)로 그날 유실됐다. exit 4 는 retry 잡 대상이 아니라 여기서 흡수한다.
+    마지막 시도까지 형식이 깨지면 예전처럼 parse_fail + exit 4."""
+    retries = max(0, int(os.environ.get("BRIEF_FORMAT_RETRIES", "1") or 0))
+    for attempt in range(retries + 1):
+        msg = user_msg if attempt == 0 else user_msg + _FORMAT_RETRY_NOTE
+        text = _run_claude(model=model, system_text=system_text, user_msg=msg,
+                           category=category, date_str=date_str, backoff=backoff)
+        if attempt == retries:
+            return _parse_or_exit(text, "claude", category, date_str)
+        try:
+            return parse_response(text)
+        except ResponseFormatError as e:
+            print(f"error: claude {e} (attempt {attempt + 1}) — 새 세션으로 재시도", file=sys.stderr)
+            print("--- response tail ---\n" + e.detail, file=sys.stderr)
+            append_log(LOGS_DIR, {"cli": "generate_brief", "status": "parse_retry",
+                                  "category": category, "date": date_str,
+                                  "attempt": attempt + 1, "error": f"claude {e}"[:200]})
+    raise AssertionError("unreachable")
+
+
 def _run_gemini(*, model: str, system_text: str, user_msg: str,
                 category: str, date_str: str, backoff: list[int],
                 claude_prompts=None) -> tuple[str, dict, str | None]:
@@ -293,6 +325,8 @@ def main() -> None:
             f"지금은 {now_str} (KST)입니다. 시스템 매뉴얼의 절차를 따라 오늘({date_str})의 {category.name} 이슈 브리핑을 작성하세요. "
             f"{search_hint} 그날 발행된 보도자료·뉴스를 적극 수집한 뒤, "
             f"마지막 응답에 <body_markdown>...</body_markdown> 과 <meta_json>...</meta_json> 두 태그를 정확히 포함하세요. "
+            f"이 작업은 사람이 지켜보지 않는 자동 실행입니다. 링크를 열어 확인하지 못한 기사는 빼거나 다른 기사로 바꾸고, "
+            f"중간에 멈추거나 다음 조치를 제안하는 메시지로 끝내지 말고 반드시 두 태그를 갖춘 완성본으로 끝내세요. "
             f"meta_json의 published_at은 {published_at}을 그대로 사용하세요."
         ) + history_text
         return system_text, user_msg
@@ -310,9 +344,9 @@ def main() -> None:
             category=category.slug, date_str=date_str, backoff=backoff,
             claude_prompts=prompts(False))
     else:
-        final_text = _run_claude(model=model, system_text=system_text, user_msg=user_msg,
-                                 category=category.slug, date_str=date_str, backoff=backoff)
-        body, meta = _parse_or_exit(final_text, "claude", category.slug, date_str)
+        body, meta = _claude_with_format_retry(model=model, system_text=system_text,
+                                               user_msg=user_msg, category=category.slug,
+                                               date_str=date_str, backoff=backoff)
 
     # 제목 안전망. LLM 이 옛 말머리(`[부동산 주간 이슈 브리핑] 2026-09-05`)를 붙이면 검색 키워드가
     # 제목 앞단에서 밀려난다. 앞의 말머리·날짜를 걷어내고 `| 9월 1주차 부동산 브리핑` 꼬리를 붙인다.
