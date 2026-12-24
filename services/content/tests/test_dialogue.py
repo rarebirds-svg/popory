@@ -127,3 +127,11 @@ def test_breath_before_speech_is_cut_but_first_consonant_stays(breath):
     raw = bytes(4800) + noise(breath, 200) + noise(0.08, 1200) + _tone(1.0) + noise(0.5, 150)
     got = len(dialogue_video._trim(raw)) / 2 / 24000
     assert 1.0 + 0.08 + 0.10 <= got <= 1.0 + dialogue_video.ONSET_KEEP + dialogue_video.HEAD_KEEP + 0.36
+
+
+def test_too_long_shorts_script_is_rejected_but_longform_is_not():
+    # 2026-12-25 첫 쇼츠는 613자로 94.7초가 되어 공개 기준(90초)에 걸렸다.
+    long = {"caption": "출소", "turns": [A, B, {"who": "주인", "text": "가" * dialogue.SHORTS_MAX_CHARS}]}
+    with pytest.raises(ContractError, match="너무 김"):
+        dialogue.parse_dialogue(_out([long]))
+    assert dialogue.parse_dialogue(_out([long]), ending_cta=True)[0]
