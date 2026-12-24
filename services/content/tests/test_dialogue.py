@@ -18,6 +18,7 @@ def test_parse_keeps_speakers_and_adds_labelled_ending():
     scenes, meta = dialogue.parse_dialogue(_out([{"caption": "출소", "turns": [A, B], "board": {"type": "stat", "value": "20년", "label": "수감"}}]),
                                            ending_cta=True)
     assert dialogue.turns(scenes[0]["narration"]) == [("주인", A["text"]), ("손님", B["text"])]
+    assert dialogue.CAST_NOTE in meta["description"]
     assert dialogue.is_dialogue(scenes) and "구독" in scenes[-1]["narration"] and scenes[0]["board"]["value"] == "20년"
     assert "구독" not in dialogue.parse_dialogue(_out([{"caption": "출소", "turns": [A, B]}]))[0][-1]["narration"]
 

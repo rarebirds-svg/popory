@@ -17,6 +17,7 @@ SPEAKERS = (OWNER, GUEST)
 _LINE = re.compile(rf"^\s*({OWNER}|{GUEST})\s*[:：]\s*(.+?)\s*$")
 # 두 사람이 모두 말하는 장면이 이 비율에 못 미치면 대화가 아니라 번갈아 읽는 낭독이다 — 대본을 다시 받는다.
 MIN_BOTH_RATIO = 0.5
+CAST_NOTE = "영상 속 책방 주인과 손님은 가상의 인물이며, 목소리는 AI로 만들었습니다."
 ENDING_CTA_TURNS = ((GUEST, "오늘 이야기, 저는 한동안 곱씹을 것 같아요."),
                     (OWNER, "여러분은 어떤 대목이 마음에 남으셨나요? 댓글로 들려주세요. "
                             "구독과 좋아요도 부탁드립니다. 화면에 보이는 추천 영상도 함께 보시죠."))
@@ -97,7 +98,9 @@ def parse_dialogue(text: str, *, ending_cta: bool = False) -> "tuple[list[dict[s
         raise ContractError("첫 대사는 주인이 해야 함")
     if ending_cta and "구독" not in scenes[-1]["narration"]:
         scenes.append({"caption": ENDING_CTA_CAPTION, "narration": join(list(ENDING_CTA_TURNS))})
-    meta["description"] = append_description_cta(meta.get("description", ""))
+    # 두 사람을 실제 책방 주인·전문가로 오해하지 않게 밝힌다.
+    summary = f"{str(meta.get('description') or '').rstrip()}\n\n{CAST_NOTE}".strip()
+    meta["description"] = append_description_cta(summary)
     meta["format"] = "dialogue"
     return scenes, meta
 
