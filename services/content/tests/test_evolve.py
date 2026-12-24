@@ -132,11 +132,13 @@ def test_publish_only_when_switched_on_and_gate_passed(monkeypatch):
     monkeypatch.setattr(evolve.requests, "get", lambda url, **k: _Resp(dict(state)))
     monkeypatch.setattr(evolve.requests, "put", put)
     monkeypatch.setattr(evolve, "_notify", lambda t: None)
-    evolve._save("gates/ok.json", {"blockers": [], "title": "t"})
-    evolve._save("gates/bad.json", {"blockers": ["x"], "title": "t"})
+    evolve._save("gates/ok.json", {"blockers": [], "title": "t", "day": 8})
+    evolve._save("gates/bad.json", {"blockers": ["x"], "title": "t", "day": 1})
     assert evolve.publish("tok", "ok", "V") is None and not puts        # 스위치가 꺼져 있으면 손대지 않는다
     monkeypatch.setattr(evolve, "ENABLED", True)
-    monkeypatch.setattr(evolve, "PUBLISH", True)
+    monkeypatch.setattr(evolve, "PUBLISH", "trial")
+    assert evolve.publish("tok", "ok", "V") is None and not puts        # 시험 기간(7일)이 지난 영상
+    monkeypatch.setattr(evolve, "PUBLISH", "1")
     assert evolve.publish("tok", "bad", "V") == "held" and evolve.publish("tok", "none", "V") is None and not puts
     assert evolve.publish("tok", "ok", "V") == "public"
     assert puts == [{"id": "V", "status": {"license": "youtube", "privacyStatus": "public"}}]

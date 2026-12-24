@@ -30,7 +30,7 @@ from popory_content.youtube_upload import VIDEOS_URL, UploadError
 
 LOGS_DIR = Path(__file__).resolve().parent.parent / "logs"
 ENABLED = os.environ.get("POPORY_EVOLVE", "0") == "1"
-PUBLISH = os.environ.get("POPORY_EVOLVE_PUBLISH", "0") == "1"
+PUBLISH = os.environ.get("POPORY_EVOLVE_PUBLISH", "0")     # 0 공개 안 함 · trial 시험 기간에 만든 것만 · 1 계속
 TRIAL_DAYS = int(os.environ.get("POPORY_EVOLVE_DAYS", "7"))
 KST = ZoneInfo("Asia/Seoul")
 ANALYTICS_URL = "https://youtubeanalytics.googleapis.com/v2/reports"
@@ -516,6 +516,7 @@ def trial_report(videos: "list[dict]", scores: "dict[str, dict]", plans: "dict[s
                       *[f"- {scores[v['id']]['score']:.2f} · 조회 {v['views']} · {v['title']}" for v in judged],
                       f"추정 순위는 대화 {formats['dialogue']['mean']:.2f}, 낭독 {formats['narration']['mean']:.2f}입니다.",
                       "편수가 적어 아직 확정은 아닙니다. 내일부터 형식도 성과를 보고 스스로 고릅니다.",
+                      *(["자동 공개는 오늘까지입니다. 내일부터는 비공개로 올립니다."] if PUBLISH == "trial" else []),
                       *[f"배운 점: {x['text']}" for x in lessons]])
 
 
@@ -615,7 +616,7 @@ def stamp(job_id: str, plan: "dict[str, Any]", meta: "dict[str, Any]", *, shorts
     why = blockers(meta, shorts=shorts, images_missing=images_missing)
     meta["evolve"] = {k: plan.get(k) for k in ("date", "day", "angle", "hook", "format", "lessons", "person", "event", "why", "sources")}
     meta["evolve"]["blockers"] = why
-    _save(f"gates/{job_id}.json", {"blockers": why, "title": meta.get("title", "")})
+    _save(f"gates/{job_id}.json", {"blockers": why, "title": meta.get("title", ""), "day": plan["day"]})
 
 
 def forget_gate(job_id: str) -> None:
@@ -625,8 +626,8 @@ def forget_gate(job_id: str) -> None:
 
 def publish(access_token: str, job_id: str, video_id: str) -> "str | None":
     """판정을 통과한 영상을 공개로 바꾸고, 정말 바뀌었는지 다시 읽어 확인한다. 이 루프의 영상이 아니면 None."""
-    gate = _load(f"gates/{job_id}.json", None) if ENABLED and PUBLISH else None
-    if gate is None:
+    gate = _load(f"gates/{job_id}.json", None) if ENABLED and PUBLISH in ("1", "trial") else None
+    if gate is None or (PUBLISH == "trial" and gate["day"] > TRIAL_DAYS):
         return None
     if gate["blockers"]:
         _log("publish_held", job=job_id, video=video_id, why=gate["blockers"])
