@@ -91,3 +91,25 @@ def test_voice_pair_fallback_is_whole_video(monkeypatch, tmp_path):
 def test_bad_voice_setting_uses_defaults():
     assert dialogue_video.parse_pairs("하나뿐") == dialogue_video.parse_pairs(None)
     assert dialogue_video.parse_pairs("a,b;c,d") == [("a", "b"), ("c", "d")]
+
+
+def _tone(seconds, amp=8000):
+    import math
+    from array import array
+    return array("h", [int(amp * math.sin(i * 0.05)) for i in range(int(seconds * 24000))]).tobytes()
+
+
+@pytest.mark.parametrize("head", [0.0, 0.06, 0.48])
+def test_leading_silence_is_trimmed_to_a_fixed_length(head):
+    # 2026-12-25 맥미니 실측: 문장 앞 무음이 0.06~0.48초로 제각각이라 자막이 말보다 먼저 나왔다.
+    click = _tone(0.005) if head > 0.4 else b""
+    raw = click + bytes(int(head * 24000) * 2) + _tone(1.0) + bytes(int(0.6 * 24000) * 2)
+    got = len(dialogue_video._trim(raw)) / 2 / 24000
+    want = min(head, dialogue_video.HEAD_KEEP) + 1.0 + dialogue_video.TAIL_KEEP
+    assert abs(got - want) < 0.03
+
+
+def test_soft_first_sound_is_kept_and_silence_only_is_untouched():
+    soft = _tone(0.1, amp=120)            # 큰 소리보다 약 36dB 작은 첫소리
+    assert len(dialogue_video._trim(bytes(9600) + soft + _tone(1.0))) / 2 / 24000 > 1.1
+    assert dialogue_video._trim(bytes(4800)) == bytes(4800)
