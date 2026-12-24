@@ -17,6 +17,8 @@ SPEAKERS = (OWNER, GUEST)
 _LINE = re.compile(rf"^\s*({OWNER}|{GUEST})\s*[:：]\s*(.+?)\s*$")
 # 두 사람이 모두 말하는 장면이 이 비율에 못 미치면 대화가 아니라 번갈아 읽는 낭독이다 — 대본을 다시 받는다.
 MIN_BOTH_RATIO = 0.5
+# 쇼츠 대사 글자 수(공백 포함) 상한. 실측 613자가 94.7초였다(2026-12-25) — 500자면 약 77초라 공개 기준(90초) 안이다.
+SHORTS_MAX_CHARS = 500
 CAST_NOTE = "영상 속 책방 주인과 손님은 가상의 인물이며, 목소리는 AI로 만들었습니다."
 ENDING_CTA_TURNS = ((GUEST, "오늘 이야기, 저는 한동안 곱씹을 것 같아요."),
                     (OWNER, "여러분은 어떤 대목이 마음에 남으셨나요? 댓글로 들려주세요. "
@@ -96,6 +98,10 @@ def parse_dialogue(text: str, *, ending_cta: bool = False) -> "tuple[list[dict[s
         raise ContractError(f"두 사람이 함께 말하는 장면이 부족함({both}/{len(scenes)})")
     if turns(scenes[0]["narration"])[0][0] != OWNER:
         raise ContractError("첫 대사는 주인이 해야 함")
+    # 롱폼만 엔딩 CTA 를 붙이므로 ending_cta 가 꺼져 있으면 쇼츠다.
+    chars = sum(len(line) for s in scenes for _, line in turns(s["narration"]))
+    if not ending_cta and chars > SHORTS_MAX_CHARS:
+        raise ContractError(f"쇼츠 대사가 너무 김({chars}자, 상한 {SHORTS_MAX_CHARS}자)")
     if ending_cta and "구독" not in scenes[-1]["narration"]:
         scenes.append({"caption": ENDING_CTA_CAPTION, "narration": join(list(ENDING_CTA_TURNS))})
     # 두 사람을 실제 책방 주인·전문가로 오해하지 않게 밝힌다.
@@ -106,7 +112,9 @@ def parse_dialogue(text: str, *, ending_cta: bool = False) -> "tuple[list[dict[s
 
 
 def _dialogue_rules(shorts: bool) -> str:
-    length = ("- 전체는 소리 내어 45~60초입니다. 장면마다 대사 1~3개, 한 대사는 한두 문장(문장마다 40자 안쪽)입니다.\n"
+    length = ("- 전체는 소리 내어 45~60초입니다. **대사 글자 수를 모두 더해 330~390자**(공백 포함)로 쓰고, 출력 전에 직접 세어 넘으면 줄입니다. "
+              f"{SHORTS_MAX_CHARS}자를 넘으면 대본을 버리고 다시 씁니다.\n"
+              "- 대사는 모두 합쳐 12개 안팎, 한 대사는 한 문장(평균 30자)이 기본입니다. 절반이 넘는 장면에서는 두 사람이 모두 말하고, 나머지는 한 사람만 말해도 됩니다.\n"
               "- 구독·좋아요 요청은 넣지 않습니다.\n" if shorts else
               "- 장면마다 대사 3~7개를 오가고, 장면 평균 약 35초·전체 길이는 위 규칙대로 채웁니다. 손님의 말은 전체의 3분의 1쯤입니다.\n"
               "- 구독·좋아요 요청은 마지막 장면에만 넣습니다.\n")
