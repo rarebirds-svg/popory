@@ -1,6 +1,7 @@
 # 대화 대본 렌더 — 두 목소리를 문장별로 합성하고, 고정 책방 무대(stage) 위에 그림판·자막·말하는 인물을 얹는다.
 import os
 import time
+import wave
 from array import array
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,10 @@ VOICE_PAIRS = parse_pairs(os.environ.get("POPORY_DIALOGUE_VOICES"))
 SAME_GAP, TURN_GAP, ASK_GAP = 0.45, 0.6, 0.75
 SCENE_GAP = 1.0            # 장면 끝 무음 — 크로스페이드(XFADE_TD 0.4초)보다 길어야 다음 장면 첫말과 겹치지 않는다
 TARGET_RMS = 3277.0        # 두 목소리의 발화 음량을 같은 크기(-20 dBFS)로 맞춘다
+# Chirp3-HD 는 문장마다 앞에 0.06~0.48초의 무음을 제멋대로 붙인다(2026-12-25 맥미니 실측 — 자막이 말보다 0.49초 앞섰다).
+# 앞뒤 무음을 이만큼만 남기고 잘라야 자막도 맞고, 문장 사이 쉼도 위에서 정한 길이가 된다.
+HEAD_KEEP, TAIL_KEEP = 0.04, 0.10
+TRIM_DB = 42.0             # 큰 소리보다 이만큼 작으면 무음. 첫 자음의 여린 숨소리는 남도록 싱크 점검(35dB)보다 낮게 잡는다
 SYNTH_ATTEMPTS, SYNTH_WAIT = 3, 3.0     # 잠깐의 연결 끊김 한 번으로 영상 전체 목소리가 바뀌지 않게 쉬었다 다시 부른다
 
 
@@ -52,6 +57,25 @@ def _speech_rms(pcm: bytes) -> float:
     return (total / count) ** 0.5 if count else 0.0
 
 
+def _trim(pcm: bytes, rate: int = video.AUDIO_RATE) -> bytes:
+    """앞뒤 무음을 잘라 낸다(HEAD_KEEP·TAIL_KEEP 만 남김). 소리가 없으면 그대로 돌려준다."""
+    a = array("h")
+    a.frombytes(pcm[: len(pcm) // 2 * 2])
+    n = rate // 100
+    levels = [(sum(v * v for v in a[i:i + n]) / n) ** 0.5 for i in range(0, len(a) - n + 1, n)]
+    if not levels or max(levels) < 100:
+        return pcm
+    loud = sorted(levels)[int(len(levels) * 0.95)]
+    on = [i for i, v in enumerate(levels) if v > loud * 10 ** (-TRIM_DB / 20)]
+    # 10ms 짜리 '틱' 하나를 말로 보지 않게, 두 칸 이상 이어진 소리에서 시작하고 끝낸다.
+    runs = [i for i in on if i + 1 < len(levels) and levels[i + 1] > loud * 10 ** (-TRIM_DB / 20)]
+    if not runs:
+        return pcm
+    start = max(0, runs[0] * n - round(HEAD_KEEP * rate))
+    end = min(len(a), (runs[-1] + 2) * n + round(TAIL_KEEP * rate))
+    return a[start:end].tobytes()
+
+
 def _synth_all(scene_units: "list[list[tuple[str, str]]]", pair: "tuple[str, str]", work: Path) -> "list[list[Path]] | None":
     """모든 문장을 한 짝의 목소리로 합성해 WAV 로 둔다. 한 문장이라도 안 되면 None."""
     voice = dict(zip(dialogue.SPEAKERS, pair))
@@ -72,8 +96,13 @@ def _synth_all(scene_units: "list[list[tuple[str, str]]]", pair: "tuple[str, str
             seg = work / f"d{i}_{j}.mp3"
             seg.write_bytes(data)
             wav = video._to_wav(seg)
+            pcm = _trim(video._decode_pcm(wav) or b"")
+            if pcm:
+                with wave.open(str(wav), "wb") as f:
+                    f.setparams((1, 2, video.AUDIO_RATE, 0, "NONE", ""))
+                    f.writeframes(pcm)
             if len(levels[who]) < 12:      # 화자 음량은 앞쪽 몇 문장이면 충분히 잡힌다
-                rms = _speech_rms(video._decode_pcm(wav) or b"")
+                rms = _speech_rms(pcm)
                 if rms:
                     levels[who].append(rms)
             row.append(wav)
