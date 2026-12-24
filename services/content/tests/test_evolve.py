@@ -208,3 +208,12 @@ def test_off_by_default(monkeypatch):
     monkeypatch.setattr(evolve, "ENABLED", False)
     assert evolve.plan_for("담론 - 신영복") is None
     assert auto_create._evolve_plan(None, "u", None) is None
+
+
+@pytest.mark.parametrize("seconds,held", [(55.0, False), (130.0, True)])
+def test_gate_reads_length_from_what_the_renderer_really_records(seconds, held):
+    # 2026-12-25 첫 영상 두 편이 길이 '0초'로 막혔다 — 렌더 기록이 작업 메타로 옮겨지지 않았는데 시험은 손으로 쓴 메타만 봤다.
+    from popory_content import video
+    tts = video.tts_meta("ko-KR-Chirp3-HD-Iapetus", {"sentences": 26, "total_seconds": seconds, "scene_starts": [0.0],
+                                                     "sync": {"judged": True, "p95_ms": 77, "drift_ms": -7}})
+    assert bool(evolve.blockers(_ok_meta(tts=tts), shorts=True, images_missing=0)) is held
