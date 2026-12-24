@@ -31,6 +31,7 @@ from popory_content.options import parse_options, parse_shorts_options, SCENE_CO
 from popory_content.jwt_signer import KeyMaterial, sign_for_portal
 from popory_content.portal_client import MultipartUnsupported, PortalClient, PortalError
 from popory_content.log import append_log
+from popory_content import evolve
 from popory_content import runtime_info
 from popory_content.usage import cached_claude_usage
 from popory_content.tts_config import build_tts_config
@@ -278,7 +279,10 @@ def _run_claimed(client, data: dict) -> bool:
             problem = media_tools_problem()
             if problem:
                 raise VideoError(problem)
+        # 자가발전 루프가 이 주제로 세운 오늘의 계획(없으면 None → 예전 방식 그대로).
+        plan = evolve.plan_for(job["topic"]) if platform in ("youtube", "shorts") else None
         if platform in ("youtube", "shorts") and _is_rerender(job):
+            evolve.forget_gate(job_id)
             _rerender_video(client, job, data.get("draft"), portrait=platform == "shorts")
         elif platform == "youtube":
             opts = parse_options(job.get("params_json"))
@@ -292,7 +296,10 @@ def _run_claimed(client, data: dict) -> bool:
                 scene_count=SCENE_COUNT[opts["length"]],
                 image_style_kw=STYLE[opts["image_style"]],
                 voice=VOICE[opts["voice"]],
+                **(evolve.video_kwargs(plan, shorts=False) if plan else {}),
             )
+            if plan:
+                evolve.stamp(job_id, plan, meta, shorts=False, images_missing=img_missing)
             meta["worker_commit"] = runtime_info._short(runtime_info.LOADED_COMMIT)
             _log_tts_fallback(job_id, meta)
             _log_sync(job_id, meta)
@@ -313,9 +320,11 @@ def _run_claimed(client, data: dict) -> bool:
                 image_style_kw=STYLE[opts["image_style"]],
                 voice=VOICE[opts["voice"]],
                 portrait=True,
-                system_prompt_builder=build_shorts_system_prompt,
-                user_msg_builder=build_shorts_user_message,
+                **{"system_prompt_builder": build_shorts_system_prompt, "user_msg_builder": build_shorts_user_message,
+                   **(evolve.video_kwargs(plan, shorts=True) if plan else {})},
             )
+            if plan:
+                evolve.stamp(job_id, plan, meta, shorts=True, images_missing=img_missing)
             meta["worker_commit"] = runtime_info._short(runtime_info.LOADED_COMMIT)
             _log_tts_fallback(job_id, meta)
             _log_sync(job_id, meta)
@@ -1024,6 +1033,7 @@ def run_upload_once(client) -> bool:
                 append_log(LOGS_DIR, {"worker": "content", "status": "playlist_failed", "job": job_id, "error": str(e)[:200]})
         client.patch(f"/api/content/jobs/{job_id}/youtube-result", json={"status": "done", "video_id": video_id})
         append_log(LOGS_DIR, {"worker": "content", "status": "uploaded", "job": job_id, "video": video_id})
+        evolve.publish(data["access_token"], job_id, video_id)   # 검사를 통과한 자가발전 영상만 공개(스위치 꺼짐이면 아무 일도 안 함)
     except Exception as e:  # noqa: BLE001 — 업로드 실패는 result 에 기록하고 계속
         try:
             client.patch(f"/api/content/jobs/{job_id}/youtube-result", json={"status": "failed", "error": str(e)[:500]})

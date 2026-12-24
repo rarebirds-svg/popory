@@ -22,6 +22,7 @@ from popory_content.script_review import review_script
 from popory_content.subtitles import scene_offsets, Cue
 from popory_content.youtube_rules import attach_chapters, check_package, normalize_tags
 from popory_content.rerender import scene_records
+from popory_content import dialogue
 from popory_content import sync_check
 from popory_content import gemini_tts
 from popory_content import tts as _tts
@@ -111,7 +112,7 @@ def generate_scenes(*, topic: str, sources: list[dict[str, Any]], style_samples:
                     job_id: str = "adhoc", scene_count: int = 8,
                     image_style_kw: str = "photorealistic, cinematic",
                     system_prompt_builder=None, user_msg_builder=None,
-                    feature: str = "video_script") -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                    feature: str = "video_script", script_parser=None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     sp_builder = system_prompt_builder or build_video_system_prompt
     um_builder = user_msg_builder or build_video_user_message
     # 장면 안 컷 전환은 롱폼만(쇼츠는 장면이 짧다). 꺼져 있으면 인자를 넘기지 않아 프롬프트가 예전과 같다.
@@ -120,7 +121,7 @@ def generate_scenes(*, topic: str, sources: list[dict[str, Any]], style_samples:
     um = um_builder(topic, sources)
     # 롱폼과 쇼츠는 대본 성격이 달라 어드민에서 따로 고를 수 있다(feature 로 갈린다).
     # 엔딩 CTA 보장은 롱폼만 — 쇼츠는 60초 안에 CTA 를 넣지 않는다.
-    parse = functools.partial(parse_video, ending_cta=(feature == "video_script"))
+    parse = functools.partial(script_parser or parse_video, ending_cta=(feature == "video_script"))
     return run_claude_cli(system_prompt=sp, user_msg=um, parse=parse, job_id=job_id,
                           model=model_for(feature), effort=effort_for(feature))
 
@@ -1242,6 +1243,43 @@ def _scene_narration(i: int, narration: str, pre: "dict[str, Any] | None", voice
     return _Narration(sentences, audio, seg_durs, gaps, list(seg_durs), seg_audios)
 
 
+def _assemble(clips: list[Path], scene_local_cues: list[list[Cue]], scene_first_clip: list[int], job_id: str,
+              work: Path, portrait: bool, tts_stats: dict[str, Any]) -> tuple[Path, list[Cue]]:
+    """장면 클립들을 크로스페이드로 잇고 마스터 MP4 와 전체 자막 시각을 만든다(낭독·대화 렌더 공용)."""
+    clip_durations = [_duration(c) for c in clips]
+    joined = work / "joined.mkv"   # 오디오는 마스터 단계에서 한 번만 AAC 로 인코딩한다
+    if len(clips) == 1:
+        shutil.copy(clips[0], joined)
+    else:
+        graph, vlabel, alabel = _xfade_graph(clip_durations)
+        cmd = [FFMPEG_BIN, "-y"]
+        for c in clips:
+            cmd += ["-i", str(c)]
+        cmd += [
+            "-filter_complex", graph,
+            "-map", f"[{vlabel}]", "-map", f"[{alabel}]",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(FPS), *_x264_q(portrait), "-c:a", "pcm_s16le", str(joined),
+        ]
+        _run(cmd)
+    out = work / "out.mp4"
+    total = sum(clip_durations) - XFADE_TD * max(0, len(clip_durations) - 1)
+    _master_audio(joined, out, _bgm_for(job_id, total, work))
+    offsets = scene_offsets(clip_durations, XFADE_TD)
+    # 장면이 화면에 나타나는 시각(카드가 붙은 장면은 카드부터)과 전체 길이 — 설명란 챕터(youtube_rules)가 쓴다.
+    tts_stats["scene_starts"] = [round(offsets[k], 3) for k in scene_first_clip]
+    tts_stats["total_seconds"] = round(total, 3)
+    cues: list[Cue] = []
+    for off, local in zip(offsets, scene_local_cues):
+        for st, en, text in local:
+            cues.append((off + st, off + en, text))
+    # 완성 영상에서 자막과 실제 발화 시작이 맞는지 잰다(meta.tts.sync). 점검일 뿐이라 실패해도 영상은 그대로 낸다.
+    try:
+        tts_stats["sync"] = sync_check.measure(out, cues)
+    except Exception:  # noqa: BLE001
+        pass
+    return out, cues
+
+
 def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
                  image_fetcher: Any = None, voice: str = "ko-KR-Chirp3-HD-Aoede",
                  portrait: bool = False,
@@ -1259,6 +1297,11 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
         tts_stats = {}
     if not Path(FONT_PATH).exists():
         raise VideoError(f"한국어 폰트 없음: {FONT_PATH}")
+    if dialogue.is_dialogue(scenes):
+        # 대사에 화자 표시가 있는 대본은 고정 책방 무대로 간다(재렌더도 대본만 보고 같은 길을 탄다).
+        from popory_content import dialogue_video
+        return dialogue_video.render(scenes, job_id=job_id, image_fetcher=image_fetcher, portrait=portrait,
+                                     tts_stats=tts_stats)
     work = TMP / f"video_{job_id}"
     work.mkdir(parents=True, exist_ok=True)
     clips: list[Path] = []
@@ -1416,37 +1459,7 @@ def render_video(scenes: list[dict[str, Any]], job_id: str = "adhoc",
         ])
         clips.append(clip)
 
-    clip_durations = [_duration(c) for c in clips]
-    joined = work / "joined.mkv"   # 오디오는 마스터 단계에서 한 번만 AAC 로 인코딩한다
-    if len(clips) == 1:
-        shutil.copy(clips[0], joined)
-    else:
-        graph, vlabel, alabel = _xfade_graph(clip_durations)
-        cmd = [FFMPEG_BIN, "-y"]
-        for c in clips:
-            cmd += ["-i", str(c)]
-        cmd += [
-            "-filter_complex", graph,
-            "-map", f"[{vlabel}]", "-map", f"[{alabel}]",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(FPS), *_x264_q(portrait), "-c:a", "pcm_s16le", str(joined),
-        ]
-        _run(cmd)
-    out = work / "out.mp4"
-    total = sum(clip_durations) - XFADE_TD * max(0, len(clip_durations) - 1)
-    _master_audio(joined, out, _bgm_for(job_id, total, work))
-    offsets = scene_offsets(clip_durations, XFADE_TD)
-    # 장면이 화면에 나타나는 시각(카드가 붙은 장면은 카드부터)과 전체 길이 — 설명란 챕터(youtube_rules)가 쓴다.
-    tts_stats["scene_starts"] = [round(offsets[k], 3) for k in scene_first_clip]
-    tts_stats["total_seconds"] = round(total, 3)
-    cues: list[Cue] = []
-    for off, local in zip(offsets, scene_local_cues):
-        for st, en, text in local:
-            cues.append((off + st, off + en, text))
-    # 완성 영상에서 자막과 실제 발화 시작이 맞는지 잰다(meta.tts.sync). 점검일 뿐이라 실패해도 영상은 그대로 낸다.
-    try:
-        tts_stats["sync"] = sync_check.measure(out, cues)
-    except Exception:  # noqa: BLE001
-        pass
+    out, cues = _assemble(clips, scene_local_cues, scene_first_clip, job_id, work, portrait, tts_stats)
     return out, images_missing, images_total, cues
 
 
@@ -1502,6 +1515,7 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
     raw: dict[int, tuple[list[bytes], int, bool]] = {}
     align: dict[str, Any] = {}      # 문장 정렬에서 가장 벗어난 말빠르기 비(진단용 — meta.tts.align)
     requests_made = 0
+    extra_format: "str | None" = None
 
     def save(i: int, pieces: "list[bytes]", rate: int) -> None:
         raw[i] = (list(pieces), rate, False)
@@ -1520,10 +1534,15 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
         raw[i] = ([pcm], rate, True)
 
     def synth(grp: list[int]) -> tuple[bytes, int]:
-        nonlocal requests_made
+        nonlocal requests_made, extra_format
         chars = sum(sum(weights[i]) for i in grp)
         for attempt in range(gemini_tts.NOTES_READ_RETRIES + 1):
-            pcm, rate = gemini_tts.synthesize_scene("\n\n".join(texts[i] for i in grp), voice, **(request or {}))
+            # 2026-12-20~24 매일 세 번 모두 지시문을 읽어 영상이 전부 예비 음성으로 내려갔다 — 같은 형식으로 다시 보내면
+            # 또 읽는다. 다시 받을 땐 읽을 지시문이 아예 없는 형식(structured)으로 바꾼다.
+            if attempt:
+                extra_format = "structured"      # 뒤 묶음도 처음부터 이 형식으로 받는다
+            args = {**(request or {}), **({"fmt": extra_format} if extra_format else {})}
+            pcm, rate = gemini_tts.synthesize_scene("\n\n".join(texts[i] for i in grp), voice, **args)
             requests_made += 1
             # 모델이 연출 지시문까지 읽었거나 없는 말을 붙였다 — 정렬은 이걸 문장으로 착각해 자막을 밀어 버리므로
             # 이 응답은 쓰지 않고 다시 받는다(meta.tts.extra_speech 에 남긴다).
@@ -1580,6 +1599,8 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
         tts_stats["engine_fallback"] = f"합성 실패 — {e}"
         return None
     tts_stats["gemini_requests"] = requests_made
+    if extra_format:
+        tts_stats["request_format"] = extra_format
     if align:
         tts_stats["align"] = align
     if natural:
@@ -1788,6 +1809,9 @@ def tts_meta(voice: str, stats: "dict[str, Any]") -> dict[str, Any]:
     for key in ("split_fallback_scenes", "rechunked_scenes", "gemini_requests"):
         if stats.get(key):
             meta[key] = int(stats[key])
+    if stats.get("voices"):
+        meta["voices"] = stats["voices"]   # 대화 영상의 화자별 음성
+        meta["speaking_rate"] = _tts.fallback_rate(used)
     if stats.get("scene_match"):
         meta["scene_match"] = stats["scene_match"]
     if stats.get("sync"):
@@ -1798,7 +1822,7 @@ def tts_meta(voice: str, stats: "dict[str, Any]") -> dict[str, Any]:
         meta["extra_speech"] = stats["extra_speech"]   # 버리고 다시 받은 응답(지시문 낭독 의심)
     if gemini:
         # 어떤 방식으로 만든 영상인지 — 방식(요청 형식·자연 호흡)을 바꾼 경계에서 영상끼리 견줄 수 있게 남긴다.
-        meta["request_format"] = gemini_tts.REQUEST_FORMAT
+        meta["request_format"] = stats.get("request_format") or gemini_tts.REQUEST_FORMAT
         if stats.get("pacing"):
             meta["pacing"] = str(stats["pacing"])
     return meta
@@ -1810,17 +1834,33 @@ def make_video(*, topic: str, sources: list[dict[str, Any]], style_samples: list
                voice: str = "ko-KR-Chirp3-HD-Aoede",
                portrait: bool = False,
                system_prompt_builder=None, user_msg_builder=None,
-               extra_image_fetcher: Any = None) -> tuple[Path, list[dict[str, Any]], dict[str, Any], int, int, list[Cue]]:
+               extra_image_fetcher: Any = None,
+               script_parser=None, script_check=None) -> tuple[Path, list[dict[str, Any]], dict[str, Any], int, int, list[Cue]]:
     scenes, meta = generate_scenes(topic=topic, sources=sources, style_samples=style_samples,
                                    job_id=job_id, scene_count=scene_count, image_style_kw=image_style_kw,
                                    system_prompt_builder=system_prompt_builder, user_msg_builder=user_msg_builder,
-                                   feature="shorts_script" if portrait else "video_script")
+                                   feature="shorts_script" if portrait else "video_script",
+                                   **({"script_parser": script_parser} if script_parser else {}))
     # 첫 장면이 훅 규칙을 지켰는지 판정하고, 어겼으면 앞 문장만 고친다(fail-open). 롱폼은 프리후크(첫 문장에
     # 결과), 쇼츠는 쇼츠 기준(30자 안쪽·질문 훅 허용)으로 본다. 오탈자 검수보다 먼저 — 새로 쓴 문장도 그 검수를 거치게.
-    meta["hook_check"] = check_hook(scenes, meta, split=_split_sentences, job_id=job_id, shorts=portrait)
+    if dialogue.is_dialogue(scenes):
+        view = dialogue.hook_view(scenes)
+        meta["hook_check"] = check_hook(view, meta, split=_split_sentences, job_id=job_id, shorts=portrait)
+        dialogue.apply_hook(scenes, view)
+    else:
+        meta["hook_check"] = check_hook(scenes, meta, split=_split_sentences, job_id=job_id, shorts=portrait)
     # 렌더 전에 오탈자·고유명사 검수(치환만, fail-open). TTS·자막·제목·태그가 모두 이 대본에서
     # 나가므로 여기서 한 번 잡으면 전부 같이 고쳐진다. 결과는 meta 에 남겨 포털에서 볼 수 있게 한다.
+    spoken = [s["narration"] for s in scenes] if dialogue.is_dialogue(scenes) else None
     meta["script_review"] = review_script(scenes, meta, job_id=job_id)
+    if script_check:
+        # 사람이 보지 않고 공개하는 영상(evolve)은 여기서 사실을 한 번 더 확인하고 고친다 — 렌더 뒤엔 고칠 수 없다.
+        script_check(scenes, meta, job_id)
+    if spoken and not dialogue.is_dialogue(scenes):
+        # 치환이 화자 표시를 지웠다. 표시 없는 대사는 렌더가 낭독으로 읽으므로 고치기 전 대사로 되돌린다.
+        for s, text in zip(scenes, spoken):
+            s["narration"] = text
+        meta["fact_check"] = {"publish": False, "issues": ["교정이 화자 표시를 깨뜨려 되돌림"]}
     # 태그는 15개까지(중복 제거), 제목·썸네일 문구·검색어 규칙은 어겼는지만 남긴다(youtube_rules, 경고만).
     if "tags" in meta:
         meta["tags"] = normalize_tags(meta.get("tags"))

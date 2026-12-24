@@ -6,6 +6,7 @@ _LOG_MODULES = (
     "popory_content.auto_create",
     "popory_content.backfill_comments",
     "popory_content.backfill_descriptions",
+    "popory_content.evolve",
     "popory_content.recommend_weekly",
     "popory_content.reply_drafts",
     "popory_content.worker",

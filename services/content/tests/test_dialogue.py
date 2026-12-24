@@ -1,0 +1,92 @@
+# 두 사람 대화 형식 — 대본 파싱·화자 표시 보존·무대 그림판·목소리 짝 폴백을 본다.
+import json
+
+import pytest
+
+from popory_content import dialogue, dialogue_video, rerender, script_review, stage, video
+from popory_content.contract import ContractError
+
+A, B = {"who": "주인", "text": "스무 해 만에 걸어 나왔습니다."}, {"who": "손님", "text": "어떻게 버텼을까요?"}
+
+
+def _out(scenes, meta=None):
+    return (f"<scenes_json>{json.dumps(scenes, ensure_ascii=False)}</scenes_json>"
+            f"<video_meta>{json.dumps(meta or {'title': 't', 'description': 'd'}, ensure_ascii=False)}</video_meta>")
+
+
+def test_parse_keeps_speakers_and_adds_labelled_ending():
+    scenes, meta = dialogue.parse_dialogue(_out([{"caption": "출소", "turns": [A, B], "board": {"type": "stat", "value": "20년", "label": "수감"}}]),
+                                           ending_cta=True)
+    assert dialogue.turns(scenes[0]["narration"]) == [("주인", A["text"]), ("손님", B["text"])]
+    assert dialogue.is_dialogue(scenes) and "구독" in scenes[-1]["narration"] and scenes[0]["board"]["value"] == "20년"
+    assert "구독" not in dialogue.parse_dialogue(_out([{"caption": "출소", "turns": [A, B]}]))[0][-1]["narration"]
+
+
+@pytest.mark.parametrize("scenes", [
+    [{"caption": "c", "turns": [B, A]}],                       # 손님이 먼저
+    [{"caption": "c", "turns": [A]}],                          # 혼자 말함
+    [{"caption": "c", "turns": [{"who": "해설", "text": "x"}]}], [{"caption": "c"}], []])
+def test_parse_rejects(scenes):
+    with pytest.raises(ContractError):
+        dialogue.parse_dialogue(_out(scenes))
+
+
+def test_plain_script_is_not_dialogue():
+    assert not dialogue.is_dialogue([{"narration": "그는 이렇게 말했습니다. 주인: 없음"}])
+
+
+def test_hook_rewrite_only_changes_first_turn():
+    scenes = [{"narration": dialogue.join([("주인", "옛 첫 문장."), ("손님", "정말요?")])}]
+    view = dialogue.hook_view(scenes)
+    view[0]["narration"] = "새 첫 문장.\n이어지는 말."
+    dialogue.apply_hook(scenes, view)
+    assert dialogue.turns(scenes[0]["narration"]) == [("주인", "새 첫 문장. 이어지는 말."), ("손님", "정말요?")]
+
+
+def test_board_survives_review_and_rerender():
+    scenes = [{"caption": "c", "narration": "주인: 범트에 갔습니다.", "board": {"type": "quote", "text": "범트에서", "source": ""}}]
+    script_review.apply_fixes(scenes, {}, [{"from": "범트", "to": "버몬트"}])
+    assert scenes[0]["board"] == {"type": "quote", "text": "버몬트에서", "source": ""}
+    assert rerender.scene_records(scenes)[0]["board"] == scenes[0]["board"]
+
+
+@pytest.mark.parametrize("board", [None, {"type": "stat", "value": "많음"}, {"type": "timeline", "items": [{"when": "1", "what": "a"}]},
+                                   {"type": "relation", "people": [{"name": "가"}, {"name": "나"}], "links": [{"from": "가", "to": "다"}]}, {"type": "x"}])
+def test_bad_board_is_dropped(board):
+    assert stage.normalize_board(board) is None
+
+
+def test_board_items_appear_in_order_and_all_by_the_end():
+    got = [stage.reveal_step(u, 6, 4) for u in range(6)]
+    assert got == sorted(got) and got[0] == 1 and got[-1] == 4
+
+
+def test_gaps_are_longer_after_questions():
+    assert dialogue_video._gaps([("주인", "a."), ("주인", "b?"), ("손님", "c."), ("주인", "d.")]) == [
+        dialogue_video.SAME_GAP, dialogue_video.ASK_GAP, dialogue_video.TURN_GAP]
+    assert dialogue_video.SCENE_GAP > video.XFADE_TD
+
+
+def test_voice_pair_fallback_is_whole_video(monkeypatch, tmp_path):
+    used = []
+    monkeypatch.setattr(dialogue_video, "SYNTH_WAIT", 0)
+
+    def synth(text, voice, speaking_rate):
+        used.append(voice)
+        return None if voice == "bad" else b"x"
+    monkeypatch.setattr(video, "synthesize", synth)
+    monkeypatch.setattr(video, "_to_wav", lambda p: p)
+    monkeypatch.setattr(video, "_decode_pcm", lambda p: b"")
+    units = [[("주인", "가."), ("손님", "나.")]]
+    assert dialogue_video._synth_all(units, ("good", "bad"), tmp_path) is None      # 한 사람만 되면 통째로 버린다
+    assert len(dialogue_video._synth_all(units, ("g1", "g2"), tmp_path)[0]) == 2
+    monkeypatch.setattr(video, "TMP", tmp_path)
+    monkeypatch.setattr(dialogue_video, "VOICE_PAIRS", [("bad", "bad")])
+    with pytest.raises(video.VideoError):
+        dialogue_video.render([{"narration": "주인: 가.\n손님: 나."}], job_id="j", image_fetcher=None, portrait=False, tts_stats={})
+    assert "say" not in used
+
+
+def test_bad_voice_setting_uses_defaults():
+    assert dialogue_video.parse_pairs("하나뿐") == dialogue_video.parse_pairs(None)
+    assert dialogue_video.parse_pairs("a,b;c,d") == [("a", "b"), ("c", "d")]

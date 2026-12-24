@@ -1969,11 +1969,12 @@ def test_render_video_gemini_discards_response_with_extra_speech(monkeypatch, tm
     # 2026-12-18·19: 모델이 영어 연출 지시문까지 읽어 영상 맨 앞에 영어 약 40초가 붙고 자막이 밀렸다.
     from popory_content import video, gemini_tts
     _gemini_stub(monkeypatch, tmp_path, video, gemini_tts)
-    calls = []
+    calls, formats = [], []
     good = _fake_gemini([])
 
-    def synth(text, voice):
+    def synth(text, voice, fmt=None):
         calls.append(text)
+        formats.append(fmt)
         pcm, rate = good(text, voice)
         if len(calls) == 1:                         # 첫 응답만 대본 앞에 40초짜리 말이 붙었다
             return _pcm_with_pauses(parts=(40.0,)) + pcm, rate
@@ -1985,6 +1986,7 @@ def test_render_video_gemini_discards_response_with_extra_speech(monkeypatch, tm
               {"caption": "b", "narration": "다음 장면 첫 문장. 그리고 끝 문장."}]
     video.render_video(scenes, job_id="gemini_extra", voice="gemini-3.8-flash-tts/Iapetus", tts_stats=stats)
     assert len(calls) == 2 and stats["gemini_requests"] == 2
+    assert formats == [None, "structured"]          # 다시 받을 땐 읽을 지시문이 없는 형식으로
     assert "engine_fallback" not in stats and stats["used_voice"].startswith("gemini-")
     assert stats["extra_speech"][0]["scenes"] == [0, 1] and stats["extra_speech"][0]["excess_s"] > 30
     meta = video.tts_meta("gemini-3.8-flash-tts/Iapetus", stats)
@@ -1997,7 +1999,7 @@ def test_render_video_gemini_extra_speech_every_time_falls_back(monkeypatch, tmp
     _gemini_stub(monkeypatch, tmp_path, video, gemini_tts)
     calls = []
     monkeypatch.setattr(gemini_tts, "synthesize_scene",
-                        lambda text, voice: calls.append(text) or (_pcm_with_pauses(parts=(40.0,)), 24000))
+                        lambda text, voice, fmt=None: calls.append(text) or (_pcm_with_pauses(parts=(40.0,)), 24000))
     monkeypatch.setattr(video, "synthesize", lambda text, voice=None: b"AUDIO")
     stats = {}
     video.render_video([{"caption": "a", "narration": "하나입니다."}, {"caption": "b", "narration": "둘입니다."}],

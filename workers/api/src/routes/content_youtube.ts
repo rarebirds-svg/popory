@@ -5,7 +5,8 @@ import { requireAuth, type AppVars } from "../middleware/session";
 import type { ServiceVars } from "../middleware/service_auth";
 import { encrypt } from "../lib/secretbox";
 
-const SCOPE = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl https://www.googleapis.com/auth/youtube.readonly";
+// yt-analytics.readonly 는 시청 지속·검색어를 읽어 다음 영상에 반영하는 데 쓴다(다시 연결해야 적용, 없어도 업로드는 그대로).
+const SCOPE = "https://www.googleapis.com/auth/yt-analytics.readonly https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl https://www.googleapis.com/auth/youtube.readonly";
 const STATE_TTL = 600;
 type Vars = AppVars & ServiceVars;
 
