@@ -113,3 +113,17 @@ def test_soft_first_sound_is_kept_and_silence_only_is_untouched():
     soft = _tone(0.1, amp=120)            # 큰 소리보다 약 36dB 작은 첫소리
     assert len(dialogue_video._trim(bytes(9600) + soft + _tone(1.0))) / 2 / 24000 > 1.1
     assert dialogue_video._trim(bytes(4800)) == bytes(4800)
+
+
+@pytest.mark.parametrize("breath", [0.3, 0.8])
+def test_breath_before_speech_is_cut_but_first_consonant_stays(breath):
+    # 숨소리는 여린 말소리만큼 커서(-30dB 안팎) 크기로는 못 가른다.
+    import random
+    from array import array
+    rng = random.Random(1)
+
+    def noise(seconds, amp):
+        return array("h", [int(rng.gauss(0, amp)) for _ in range(int(seconds * 24000))]).tobytes()
+    raw = bytes(4800) + noise(breath, 200) + noise(0.08, 1200) + _tone(1.0) + noise(0.5, 150)
+    got = len(dialogue_video._trim(raw)) / 2 / 24000
+    assert 1.0 + 0.08 + 0.10 <= got <= 1.0 + dialogue_video.ONSET_KEEP + dialogue_video.HEAD_KEEP + 0.36
