@@ -66,6 +66,15 @@ def _parse_fixes(stdout: str) -> list[dict[str, str]]:
     return out[:MAX_FIXES]
 
 
+def _board_texts(node: Any) -> list[str]:
+    """그림판(대화 영상)에 적히는 글자들. type 은 글자가 아니라 종류라 뺀다."""
+    if isinstance(node, dict):
+        return [t for k, v in node.items() if k != "type" for t in _board_texts(v)]
+    if isinstance(node, list):
+        return [t for v in node for t in _board_texts(v)]
+    return [node] if isinstance(node, str) and node else []
+
+
 def _script_text(scenes: list[dict[str, Any]], meta: dict[str, Any]) -> str:
     lines = [f"[제목] {meta.get('title', '')}", f"[설명] {meta.get('description', '')}",
              f"[태그] {', '.join(str(t) for t in meta.get('tags', []) or [])}", ""]
@@ -76,6 +85,8 @@ def _script_text(scenes: list[dict[str, Any]], meta: dict[str, Any]) -> str:
         if isinstance(card, dict):
             body = card.get("text") or " / ".join(card.get("items", []))
             lines.append(f"[장면 {i} 카드] {card.get('title') or ''} {body}".strip())
+        if isinstance(s.get("board"), dict):
+            lines.append(f"[장면 {i} 그림판] {' / '.join(_board_texts(s['board']))}")
         lines.append("")
     return "\n".join(lines)
 
@@ -99,8 +110,15 @@ def apply_fixes(scenes: list[dict[str, Any]], meta: dict[str, Any],
             text = text.replace(fx["from"], fx["to"])
         return text
 
+    def sub_board(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {k: v if k == "type" else sub_board(v) for k, v in node.items()}
+        return [sub_board(v) for v in node] if isinstance(node, list) else sub(node)
+
     if applied:
         for s in scenes:
+            if isinstance(s.get("board"), dict):
+                s["board"] = sub_board(s["board"])
             s["caption"] = sub(s.get("caption"))
             s["narration"] = sub(s.get("narration"))
             card = s.get("card")

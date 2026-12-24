@@ -114,6 +114,8 @@ def build_scenes(script: list[dict[str, str]], meta: dict[str, Any],
             scene["image_prompt"] = fallback_prompt
         if isinstance(info.get("card"), dict):
             scene["card"] = info["card"]
+        if isinstance(info.get("board"), dict):
+            scene["board"] = info["board"]   # 대화 영상의 무대 그림판
         # 추가 컷 — 저장된 프롬프트 순서대로, 남은 배경 파일이 있으면 그것을 다시 쓴다. 첫 배경을 다시 쓸 수 있을
         # 때만 남은 추가 배경을 믿는다(장면 수가 달라졌으면 순서가 어긋났을 수 있다).
         saved_extras = [str(x) for x in info.get("extra_image_prompts") or [] if isinstance(x, str) and x.strip()]
@@ -148,6 +150,8 @@ def scene_records(scenes: list[dict[str, Any]]) -> list[dict[str, Any]]:
             rec["image_prompt"] = prompt
         if isinstance(s.get("card"), dict):
             rec["card"] = s["card"]
+        if isinstance(s.get("board"), dict):
+            rec["board"] = s["board"]
         extra = s.get("saved_extra_prompts") or [x for x in s.get("extra_image_prompts") or []
                                                  if not str(x).startswith(REUSE_PREFIX)]
         if extra:

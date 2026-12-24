@@ -1,11 +1,13 @@
 # 매일 주제 1건을 골라 플랫폼 묶음 잡을 큐잉하는 스케줄러.
-# 순서: ① 포털 [예약 컨텐츠]에 오늘(KST) 날짜로 잡힌 예약 → ② 없으면 recommend 대기열(다른 날 예약분 제외).
+# 순서: ① 포털 [예약 컨텐츠]에 오늘(KST) 날짜로 잡힌 예약 → ② 자가발전 루프(evolve, 켰을 때만)가 고른 책
+#       → ③ recommend 대기열(다른 날 예약분 제외).
 import os
 import sys
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from popory_content import evolve
 from popory_content.generate import GenerateError
 from popory_content.jwt_signer import KeyMaterial, sign_for_portal
 from popory_content.portal_client import PortalClient, PortalError
@@ -99,6 +101,34 @@ def topic_with_author(title: str, author: str | None) -> str:
     return f"{t} - {a}"
 
 
+def _evolve_plan(client: PortalClient, owner_sub: str, reserved: "str | None") -> dict | None:
+    """자가발전 루프의 오늘 계획. 꺼져 있거나 실패하면 None — 그날 제작은 예전 경로로 이어진다."""
+    if not evolve.ENABLED:
+        return None
+    try:
+        return evolve.daily(client, owner_sub, reserved, [] if reserved else _pending(client, owner_sub))
+    except Exception as e:  # noqa: BLE001
+        append_log(LOGS_DIR, {"cli": "evolve", "status": "daily_failed", "error": str(e)[:300]})
+        return None
+
+
+def _create_planned(client: PortalClient, owner_sub: str, plan: dict) -> bool:
+    """루프가 고른 책으로 주제를 등록한다."""
+    body = {"owner_sub": owner_sub, "topic": plan["topic"], "author": plan["author"], "category_slug": CATEGORY_SLUG,
+            "platforms": [{"platform": p} for p in DEFAULT_PLATFORMS]}
+    if plan.get("recommendation_id"):
+        body["recommendation_id"] = plan["recommendation_id"]
+    try:
+        out = client.post("/api/content/topics/service-create", json=body)
+    except PortalError as e:
+        append_log(LOGS_DIR, {"cli": "auto_create", "status": "create_fail", "source": "evolve",
+                              "topic": plan["topic"], "error": str(e)})
+        return False
+    append_log(LOGS_DIR, {"cli": "auto_create", "status": "ok", "source": "evolve", "topic": plan["topic"],
+                          "topic_id": out.get("topic_id"), "job_ids": out.get("job_ids")})
+    return True
+
+
 def run() -> int:
     owner_sub = os.environ.get("POPORY_RECOMMEND_OWNER")
     if not owner_sub:
@@ -124,6 +154,7 @@ def run() -> int:
         title = normalize_names(raw_title)
         author = normalize_names(raw_author or "") or None
         topic = topic_with_author(title, author)
+        _evolve_plan(client, owner_sub, topic)   # 책은 사용자가 정한 그대로, 이야기 각도·훅만 루프가 정한다
         platforms = [p for p in (sch.get("platforms") or []) if p] or DEFAULT_PLATFORMS
         try:
             out = client.post("/api/content/topics/service-create", json={
@@ -144,7 +175,12 @@ def run() -> int:
                               "more_due": len(due) - 1})
         return 0
 
-    # ② 예약이 없으면 기존대로 추천 대기열(포털이 다른 날 예약분은 빼고 준다).
+    # ② 자가발전 루프가 고른 책(켜져 있을 때만). 못 골랐거나 등록에 실패하면 아래 대기열로.
+    plan = _evolve_plan(client, owner_sub, None)
+    if plan and plan.get("topic") and _create_planned(client, owner_sub, plan):
+        return 0
+
+    # ③ 예약이 없으면 기존대로 추천 대기열(포털이 다른 날 예약분은 빼고 준다).
     try:
         recs = _pending(client, owner_sub)
     except PortalError as e:
@@ -172,6 +208,8 @@ def run() -> int:
     title = normalize_names(rec["title"])
     author = normalize_names(rec.get("author") or "") or None
     topic = topic_with_author(title, author)
+    if plan:
+        evolve.remember({k: v for k, v in plan.items() if k not in ("person", "event", "why", "sources")}, topic)
     try:
         out = client.post("/api/content/topics/service-create", json={
             "owner_sub": owner_sub,

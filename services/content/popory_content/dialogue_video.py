@@ -1,0 +1,217 @@
+# 대화 대본 렌더 — 두 목소리를 문장별로 합성하고, 고정 책방 무대(stage) 위에 그림판·자막·말하는 인물을 얹는다.
+import os
+import time
+from array import array
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from popory_content import dialogue, stage, video
+from popory_content import tts as _tts
+
+# 화자 짝(주인, 손님). 앞의 짝으로 한 문장이라도 합성하지 못하면 영상 전체를 다음 짝으로 만든다 — 도중에 목소리가
+# 바뀌지 않게. 두 짝 모두 Cloud TTS 무료 한도(계열별 월 100만 자) 안에서 쓴다. macOS say 로는 내려가지 않는다.
+_DEFAULT_PAIRS = "ko-KR-Chirp3-HD-Iapetus,ko-KR-Chirp3-HD-Aoede;ko-KR-Neural2-C,ko-KR-Neural2-A"
+
+
+def parse_pairs(raw: "str | None") -> "list[tuple[str, str]]":
+    pairs = [tuple(v.strip() for v in p.split(",")) for p in (raw or "").split(";") if p.strip()]
+    good = [p for p in pairs if len(p) == 2 and all(p)]
+    return good or [tuple(p.split(",")) for p in _DEFAULT_PAIRS.split(";")]  # type: ignore[misc]
+
+
+VOICE_PAIRS = parse_pairs(os.environ.get("POPORY_DIALOGUE_VOICES"))
+# 대화는 낭독보다 빨리 오간다. 같은 사람이 이어 말할 때 / 사람이 바뀔 때 / 질문 뒤.
+SAME_GAP, TURN_GAP, ASK_GAP = 0.45, 0.6, 0.75
+SCENE_GAP = 1.0            # 장면 끝 무음 — 크로스페이드(XFADE_TD 0.4초)보다 길어야 다음 장면 첫말과 겹치지 않는다
+TARGET_RMS = 3277.0        # 두 목소리의 발화 음량을 같은 크기(-20 dBFS)로 맞춘다
+SYNTH_ATTEMPTS, SYNTH_WAIT = 3, 3.0     # 잠깐의 연결 끊김 한 번으로 영상 전체 목소리가 바뀌지 않게 쉬었다 다시 부른다
+
+
+def _units(narration: str) -> "list[tuple[str, str]]":
+    """장면 대사 → [(화자, 문장)]."""
+    return [(who, sent) for who, text in dialogue.turns(narration) or []
+            for sent in (video._split_sentences(text) or [text])]
+
+
+def _gaps(units: "list[tuple[str, str]]") -> "list[float]":
+    return [ASK_GAP if a[1].rstrip().rstrip('"”’').endswith("?") else TURN_GAP if a[0] != b[0] else SAME_GAP
+            for a, b in zip(units, units[1:])]
+
+
+def _speech_rms(pcm: bytes) -> float:
+    """말하는 구간만의 RMS(조용한 20ms 칸은 뺀다)."""
+    a = array("h")
+    a.frombytes(pcm[: len(pcm) // 2 * 2])
+    n, total, count = 480, 0.0, 0
+    for i in range(0, len(a) - n, n):
+        e = sum(v * v for v in a[i:i + n])
+        if e / n > 90000:      # -41 dBFS
+            total, count = total + e, count + n
+    return (total / count) ** 0.5 if count else 0.0
+
+
+def _synth_all(scene_units: "list[list[tuple[str, str]]]", pair: "tuple[str, str]", work: Path) -> "list[list[Path]] | None":
+    """모든 문장을 한 짝의 목소리로 합성해 WAV 로 둔다. 한 문장이라도 안 되면 None."""
+    voice = dict(zip(dialogue.SPEAKERS, pair))
+    out: list[list[Path]] = []
+    levels: dict[str, list[float]] = {who: [] for who in dialogue.SPEAKERS}
+    for i, units in enumerate(scene_units):
+        row = []
+        for j, (who, sent) in enumerate(units):
+            data = None
+            for attempt in range(SYNTH_ATTEMPTS):
+                if attempt:
+                    time.sleep(SYNTH_WAIT * attempt)
+                data = video.synthesize(sent, voice=voice[who], speaking_rate=_tts.fallback_rate(voice[who]))
+                if data:
+                    break
+            if not data:
+                return None
+            seg = work / f"d{i}_{j}.mp3"
+            seg.write_bytes(data)
+            wav = video._to_wav(seg)
+            if len(levels[who]) < 12:      # 화자 음량은 앞쪽 몇 문장이면 충분히 잡힌다
+                rms = _speech_rms(video._decode_pcm(wav) or b"")
+                if rms:
+                    levels[who].append(rms)
+            row.append(wav)
+        out.append(row)
+    gain = {who: min(3.0, max(0.33, TARGET_RMS / (sum(v) / len(v)))) if v else 1.0 for who, v in levels.items()}
+    for i, units in enumerate(scene_units):
+        for j, (who, _) in enumerate(units):
+            if abs(gain[who] - 1) < 0.06:
+                continue
+            leveled = work / f"d{i}_{j}_lv.wav"
+            video._run([video.FFMPEG_BIN, "-y", "-i", str(out[i][j]), "-af",
+                        f"volume={gain[who]:.3f},alimiter=limit=0.95:level=disabled", str(leveled)])
+            out[i][j] = leveled
+    return out
+
+
+def _segments(units: "list[tuple[str, str]]", wavs: "list[Path]", spans: "list[tuple[float, float]]", durs: "list[float]",
+              portrait: bool, total_steps: int, dur: float) -> "list[tuple[float, float, str, str, int]]":
+    """화면이 바뀌는 자리마다 (시작, 끝, 화자, 자막 한 줄, 그림판 단계). 빈틈없이 dur 까지 이어진다."""
+    wrap = video.SUB_WRAP_PORTRAIT if portrait else video.SUB_WRAP_LANDSCAPE
+    segs: list[tuple[float, float, str, str, int]] = []
+    for k, (who, sent) in enumerate(units):
+        st, _ = spans[k]
+        en = spans[k + 1][0] if k + 1 < len(spans) else dur
+        chunks = video._wrap_chunks(sent, wrap)
+        cuts = video._snap_chunk_cuts(wavs[k], chunks, durs[k]) if len(chunks) > 1 else None
+        step = stage.reveal_step(k, len(units), total_steps)
+        for chunk, (a, b) in zip(chunks, video._chunk_spans(chunks, st, durs[k], en, cuts)):
+            segs.append((a, b, who, chunk, step))
+    return segs
+
+
+def _scene_clip(i: int, scene: "dict[str, Any]", units: "list[tuple[str, str]]", wavs: "list[Path]", last: bool,
+                picture: "bytes | None", portrait: bool, work: Path) -> "tuple[Path, list[tuple[float, float, str]]]":
+    gaps = _gaps(units)
+    durs = [video._duration(w) for w in wavs]
+    audio = work / f"{i}.wav"
+    video._concat_audio_with_gaps(wavs, gaps, audio)
+    if not last:
+        padded = work / f"{i}_tail.wav"
+        video._append_silence(audio, SCENE_GAP, padded)
+        audio = padded
+    dur = video._frame_align(video._duration(audio))
+    spans = video._spans_from_durations(durs, gaps)
+    board = stage.normalize_board(scene.get("board"))
+    segs = _segments(units, wavs, spans, durs, portrait, stage.steps(board), dur)
+
+    head_png = work / f"head_{i}.png"
+    caption = str(scene.get("caption") or "").strip()
+    video._render_headline_png(caption, head_png, portrait=portrait)
+    head = Image.open(head_png).convert("RGBA")
+    stages: dict[tuple[str, int], Image.Image] = {}
+    listing, frames_done, total = [], 0, round(dur * video.FPS)
+    for n, (_, end, who, chunk, step) in enumerate(segs):
+        key = (who, step)
+        if key not in stages:
+            img = stage.base_frame(board, step, portrait, picture, caption)
+            stage.draw_people(img, portrait, who)
+            img.paste(head, (0, 0), head)
+            stages[key] = img
+        upto = total if n == len(segs) - 1 else min(total, round(end * video.FPS))
+        if upto <= frames_done:
+            continue
+        sub_png = work / f"sub_{i}_{n}.png"
+        video._render_subtitle_png(chunk, sub_png, portrait=portrait)
+        sub = Image.open(sub_png)
+        frame = stages[key].copy()
+        frame.paste(sub, (0, 0), sub)
+        path = work / f"stage_{i}_{n}.png"
+        frame.save(path, compress_level=1)
+        sub_png.unlink(missing_ok=True)
+        # 다음 화면까지의 길이를 프레임 수로 못 박는다 — 초로 적으면 반올림이 쌓여 자막이 밀린다.
+        listing += [f"file '{path.name}'", f"duration {(upto - frames_done) / video.FPS:.6f}"]
+        frames_done = upto
+    listing.append(listing[-2])      # concat 은 마지막 항목의 duration 을 무시하므로 한 번 더 적는다
+    txt = work / f"stage_{i}.txt"
+    txt.write_text("\n".join(listing) + "\n", encoding="utf-8")
+
+    lay = stage.layout(portrait)
+    inputs = ["-f", "concat", "-safe", "0", "-i", str(txt), "-i", str(audio)]
+    graph, prev = f"[0:v]fps={video.FPS}:start_time=0,format=yuv420p[b0]", "b0"
+    # 말하는 동안 입 벌린 그림을 짧게 켰다 끈다(0.26초 주기). 두 사람의 켜지는 구간만 다르다.
+    for n, who in enumerate(dialogue.SPEAKERS):
+        talk = "+".join(f"between(t,{st:.3f},{st + durs[k]:.3f})" for k, (st, _) in enumerate(spans) if units[k][0] == who)
+        if not talk:
+            continue
+        open_png = work / f"mouth_{'p' if portrait else 'l'}_{n}.png"
+        if not open_png.exists():
+            stage.character(who, True, lay["char"]).save(open_png)
+        idx = inputs.count("-i")
+        inputs += ["-loop", "1", "-i", str(open_png)]
+        x, y = lay[stage.NAMES[who][0]]
+        graph += f";[{prev}][{idx}:v]overlay={x}:{y}:enable='({talk})*lt(mod(t,0.26),0.14)'[b{n + 1}]"
+        prev = f"b{n + 1}"
+    graph += ";" + video._clip_audio_chain("[1:a]", dur) + "[aout]"
+    clip = work / f"scene_{i}.mkv"
+    video._run([video.FFMPEG_BIN, "-y", *inputs, "-filter_complex", graph, "-map", f"[{prev}]", "-map", "[aout]",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(video.FPS), *video._x264_q(portrait),
+                "-t", f"{dur:.6f}", "-frames:v", str(total), "-c:a", "pcm_s16le", str(clip)])
+    for p in work.glob(f"stage_{i}_*.png"):
+        p.unlink(missing_ok=True)
+    return clip, [(a, b, sent) for (a, b), (_, sent) in zip(spans, units)]
+
+
+def render(scenes: "list[dict[str, Any]]", *, job_id: str, image_fetcher: Any, portrait: bool,
+           tts_stats: "dict[str, Any]") -> "tuple[Path, int, int, list[Any]]":
+    """render_video 와 같은 모양(영상, 빠진 그림 수, 전체 그림 수, 자막 cue)을 돌려준다."""
+    work = video.TMP / f"video_{job_id}"
+    work.mkdir(parents=True, exist_ok=True)
+    scene_units = [_units(s["narration"]) for s in scenes]
+    wavs = None
+    for n, pair in enumerate(VOICE_PAIRS):
+        wavs = _synth_all(scene_units, pair, work)
+        if wavs is not None:
+            tts_stats["used_voice"] = pair[0]
+            tts_stats["voices"] = dict(zip(dialogue.SPEAKERS, pair))
+            if n:
+                tts_stats["engine_fallback"] = f"대화 음성 합성 실패 — {', '.join(VOICE_PAIRS[0])}"
+            break
+    if wavs is None:
+        raise video.VideoError("두 사람 목소리를 합성하지 못했습니다(모든 화자 짝 실패)")
+    tts_stats["sentences"] = sum(len(u) for u in scene_units)
+    clips, cues, missing, wanted = [], [], 0, 0
+    for i, scene in enumerate(scenes):
+        picture, prompt = None, scene.get("image_prompt")
+        if prompt and not stage.normalize_board(scene.get("board")):
+            wanted += 1
+            try:
+                picture = image_fetcher(prompt) if image_fetcher else None
+                if picture:
+                    Image.open(stage.BytesIO(picture)).verify()
+            except Exception:  # noqa: BLE001 — 그림이 없거나 깨지면 그림판에 장면 제목을 크게 적는다
+                picture = None
+            missing += picture is None
+            if picture:
+                (work / f"picture_{i}.png").write_bytes(picture)
+        clip, local = _scene_clip(i, scene, scene_units[i], wavs[i], i == len(scenes) - 1, picture, portrait, work)
+        clips.append(clip)
+        cues.append(local)
+    out, all_cues = video._assemble(clips, cues, list(range(len(clips))), job_id, work, portrait, tts_stats)
+    return out, missing, wanted, all_cues
