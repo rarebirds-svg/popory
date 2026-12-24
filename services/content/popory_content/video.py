@@ -1809,6 +1809,8 @@ def tts_meta(voice: str, stats: "dict[str, Any]") -> dict[str, Any]:
     for key in ("split_fallback_scenes", "rechunked_scenes", "gemini_requests"):
         if stats.get(key):
             meta[key] = int(stats[key])
+    if stats.get("total_seconds"):
+        meta["total_seconds"] = stats["total_seconds"]   # 자동 공개 판정(evolve.blockers)이 길이를 본다
     if stats.get("voices"):
         meta["voices"] = stats["voices"]   # 대화 영상의 화자별 음성
         meta["speaking_rate"] = _tts.fallback_rate(used)
