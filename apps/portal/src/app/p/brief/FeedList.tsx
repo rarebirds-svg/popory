@@ -42,12 +42,47 @@ function slugFromArea(area: string) {
   return area.replace(/^brief-/, "");
 }
 
-function dayOf(ts: number) {
-  return new Date(ts * 1000).getDate();
+// 발행일은 KST 기준으로 묶는다 — 엣지 런타임 기본 시간대(UTC)로 자르면 새벽 발행분이 전날로 간다.
+const KST_PARTS = new Intl.DateTimeFormat("ko-KR", {
+  timeZone: "Asia/Seoul",
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  weekday: "short",
+});
+
+function kstParts(ts: number) {
+  const parts = KST_PARTS.formatToParts(new Date(ts * 1000));
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return { year: get("year"), month: get("month"), day: get("day"), weekday: get("weekday") };
 }
 
-function monthOf(ts: number) {
-  return `${new Date(ts * 1000).getMonth() + 1}월`;
+function dateKey(ts: number) {
+  const { year, month, day } = kstParts(ts);
+  return `${year}-${month}-${day}`;
+}
+
+interface DayGroup {
+  key: string;
+  label: string;
+  items: FeedItem[];
+}
+
+export function groupByDay(items: FeedItem[], nowTs: number): DayGroup[] {
+  const todayKey = dateKey(nowTs);
+  const groups: DayGroup[] = [];
+  for (const it of items) {
+    const key = dateKey(it.published_at);
+    let g = groups[groups.length - 1];
+    if (!g || g.key !== key) {
+      const { month, day, weekday } = kstParts(it.published_at);
+      const label = `${month}월 ${day}일 (${weekday})`;
+      g = { key, label: key === todayKey ? `오늘 · ${label}` : label, items: [] };
+      groups.push(g);
+    }
+    g.items.push(it);
+  }
+  return groups;
 }
 
 export function FeedList({ initialItems, activeCat, subscribedAreas, categoryNames }: FeedListProps) {
@@ -106,45 +141,44 @@ export function FeedList({ initialItems, activeCat, subscribedAreas, categoryNam
     return <p className="mt-8 text-sm text-popory-muted">아직 발행된 브리핑이 없습니다.</p>;
   }
 
+  const groups = groupByDay(items, Date.now() / 1000);
+
   return (
     <>
-      <ul>
-        {items.map((it) => {
-          const slug = slugFromArea(it.area);
-          const badge = BADGE_COLOR[slug] ?? { bg: "bg-gray-100", text: "text-gray-700" };
-          const name = categoryNames[slug] ?? slug;
-          return (
-            <li key={it.id}>
-              <Link
-                href={`/p/${it.area}/${it.id}`}
-                className="flex gap-4 border-b border-popory-border py-4 transition hover:bg-popory-accent-soft/40"
-              >
-                <div className="w-10 shrink-0 text-center">
-                  <div className="font-serif text-[22px] font-semibold leading-none text-popory-fg">
-                    {dayOf(it.published_at)}
-                  </div>
-                  <div className="mt-0.5 text-[10px] uppercase tracking-widest text-popory-muted">
-                    {monthOf(it.published_at)}
-                  </div>
-                </div>
-                <div className="flex-1">
-                  <span className={`inline-block rounded px-1.5 py-0.5 text-[11px] font-bold ${badge.bg} ${badge.text}`}>
-                    {name}
-                  </span>
-                  <h2 className="mt-1.5 text-[17px] font-bold leading-snug text-popory-fg">
-                    {it.title}
-                  </h2>
-                  {it.summary && (
-                    <p className="mt-1 line-clamp-2 text-[13px] leading-relaxed text-popory-muted">
-                      {it.summary}
-                    </p>
-                  )}
-                </div>
-              </Link>
-            </li>
-          );
-        })}
-      </ul>
+      {groups.map((g) => (
+        <section key={g.key} className="mt-6 first:mt-0">
+          <h2 className="border-b border-popory-border pb-2 text-xs font-bold uppercase tracking-widest text-popory-muted">
+            {g.label}
+          </h2>
+          <ul>
+            {g.items.map((it) => {
+              const slug = slugFromArea(it.area);
+              const badge = BADGE_COLOR[slug] ?? { bg: "bg-gray-100", text: "text-gray-700" };
+              const name = categoryNames[slug] ?? slug;
+              return (
+                <li key={it.id} className="border-b border-popory-border">
+                  <Link
+                    href={`/p/${it.area}/${it.id}`}
+                    className="block py-4 transition hover:bg-popory-accent-soft/40"
+                  >
+                    <span className={`inline-block rounded px-1.5 py-0.5 text-[11px] font-bold ${badge.bg} ${badge.text}`}>
+                      {name}
+                    </span>
+                    <h3 className="mt-1.5 text-[17px] font-bold leading-snug text-popory-fg">
+                      {it.title}
+                    </h3>
+                    {it.summary && (
+                      <p className="mt-1 line-clamp-2 text-[13px] leading-relaxed text-popory-muted">
+                        {it.summary}
+                      </p>
+                    )}
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
       {error && (
         <p className="mt-2 text-center text-xs text-red-600">
           불러오기 실패. 다시 시도해 주세요.
