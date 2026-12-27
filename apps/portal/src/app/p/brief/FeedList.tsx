@@ -62,19 +62,10 @@ function dateKey(ts: number) {
   return `${year}-${month}-${day}`;
 }
 
-// PICK 5 짧은판과 상세판은 같은 날 같은 기사 5건을 다룬다. 한 줄로 합치고 상세판은 링크로 단다.
-const PICK5 = "brief-realestate-pick5";
-const PICK5_DETAIL = "brief-realestate-pick5-blog";
-
-interface FeedRow {
-  item: FeedItem;
-  detail?: FeedItem;
-}
-
 interface DayGroup {
   key: string;
   label: string;
-  rows: FeedRow[];
+  items: FeedItem[];
 }
 
 export function groupByDay(items: FeedItem[], nowTs: number): DayGroup[] {
@@ -86,18 +77,10 @@ export function groupByDay(items: FeedItem[], nowTs: number): DayGroup[] {
     if (!g || g.key !== key) {
       const { month, day, weekday } = kstParts(it.published_at);
       const label = `${month}월 ${day}일 (${weekday})`;
-      g = { key, label: key === todayKey ? `오늘 · ${label}` : label, rows: [] };
+      g = { key, label: key === todayKey ? `오늘 · ${label}` : label, items: [] };
       groups.push(g);
     }
-    g.rows.push({ item: it });
-  }
-  for (const g of groups) {
-    const short = g.rows.find((r) => r.item.area === PICK5);
-    const detailIdx = g.rows.findIndex((r) => r.item.area === PICK5_DETAIL);
-    if (short && detailIdx >= 0) {
-      short.detail = g.rows[detailIdx]!.item;
-      g.rows.splice(detailIdx, 1);
-    }
+    g.items.push(it);
   }
   return groups;
 }
@@ -168,7 +151,7 @@ export function FeedList({ initialItems, activeCat, subscribedAreas, categoryNam
             {g.label}
           </h2>
           <ul>
-            {g.rows.map(({ item: it, detail }) => {
+            {g.items.map((it) => {
               const slug = slugFromArea(it.area);
               const badge = BADGE_COLOR[slug] ?? { bg: "bg-gray-100", text: "text-gray-700" };
               const name = categoryNames[slug] ?? slug;
@@ -190,14 +173,6 @@ export function FeedList({ initialItems, activeCat, subscribedAreas, categoryNam
                       </p>
                     )}
                   </Link>
-                  {detail && (
-                    <Link
-                      href={`/p/${detail.area}/${detail.id}`}
-                      className="mb-4 inline-block text-[13px] font-medium text-popory-accent hover:underline"
-                    >
-                      상세판 보기 →
-                    </Link>
-                  )}
                 </li>
               );
             })}
