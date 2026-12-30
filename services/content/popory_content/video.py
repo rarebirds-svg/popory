@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import textwrap
 import wave
 import zlib
@@ -145,16 +146,36 @@ def _tool_failure(name: str, returncode: int, stderr: str, tail: int = 300) -> s
     return f"{name} exit {returncode}: {err[-tail:]}"
 
 
+# 외부 도구가 멈췄을 때 끊는 시간. 2026-12-28 장면 렌더 중 ffmpeg 가 내부 스레드 교착으로 39시간 서 있었고, 워커는 한 번에
+# 한 작업만 하므로 뒤의 작업까지 모두 막혔다. 정상 소요는 장면 하나 최대 6초, 14분짜리 영상 합치기 63초(2026-12 실측)라
+# 약 10배를 둔다. 그 작업은 처음부터 다시 돌리자 끝까지 갔으므로 한 번만 더 해 보고, 또 멈추면 그 작업만 실패시킨다.
+TOOL_TIMEOUT_SECONDS = 600
+PROBE_TIMEOUT_SECONDS = 60
+TOOL_ATTEMPTS = 2
+
+
+def _run_tool(cmd: list[str], timeout: float) -> "subprocess.CompletedProcess[str]":
+    """외부 도구를 제한 시간 안에서 돌린다. 시간을 넘기면 subprocess.run 이 프로세스를 죽이고, 다시 해 본 뒤 VideoError."""
+    name = Path(cmd[0]).name
+    for attempt in range(1, TOOL_ATTEMPTS + 1):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            print(f"[{name}] {timeout}초 동안 끝나지 않아 종료 ({attempt}/{TOOL_ATTEMPTS}) → {cmd[-1]}",
+                  file=sys.stderr, flush=True)
+    raise VideoError(f"{name} 응답 없음 — {timeout}초 제한을 {TOOL_ATTEMPTS}번 넘겨 중단했습니다.")
+
+
 def _run(cmd: list[str]) -> None:
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = _run_tool(cmd, TOOL_TIMEOUT_SECONDS)
     if r.returncode != 0:
         raise VideoError(_tool_failure(Path(cmd[0]).name, r.returncode, r.stderr, tail=400))
 
 
 def _duration(path: Path) -> float:
-    r = subprocess.run(
+    r = _run_tool(
         [FFPROBE_BIN, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-        capture_output=True, text=True,
+        PROBE_TIMEOUT_SECONDS,
     )
     if r.returncode != 0:
         raise VideoError(_tool_failure("ffprobe", r.returncode, r.stderr))
