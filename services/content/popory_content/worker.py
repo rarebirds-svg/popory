@@ -1100,6 +1100,11 @@ def run_facebook_upload_once(client) -> bool:
     return True
 
 
+# generic_brief.py 안에 claude 제한(1800초 × 최대 3회 + 대기 240초 = 94분)이 있다. 그 재시도를 끊지 않도록 더 길게 두고,
+# 스크립트 자체가 멈춘 경우만 끊는다(정상 소요는 최대 약 8분).
+CUSTOM_BRIEF_TIMEOUT_SECONDS = 2 * 60 * 60
+
+
 def run_custom_brief_once(client) -> bool:
     """온디맨드 커스텀 주제 브리핑 생성. 대기 항목 없으면 False 반환."""
     import subprocess
@@ -1121,10 +1126,15 @@ def run_custom_brief_once(client) -> bool:
     generic_script = brief_dir / "generic_brief.py"
     venv_py = brief_dir / ".venv" / "bin" / "python"
 
-    result = subprocess.run(
-        [str(venv_py), str(generic_script), "--topic-id", topic_id, "--name", name, "--force"],
-        capture_output=True, text=True,
-    )
+    try:
+        result = subprocess.run(
+            [str(venv_py), str(generic_script), "--topic-id", topic_id, "--name", name, "--force"],
+            capture_output=True, text=True, timeout=CUSTOM_BRIEF_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        append_log(LOGS_DIR, {"worker": "brief", "status": "error", "topic_id": topic_id,
+                              "stderr": f"시간 초과 — {CUSTOM_BRIEF_TIMEOUT_SECONDS}초 안에 끝나지 않아 중단"})
+        return True
 
     if result.returncode == 0:
         append_log(LOGS_DIR, {"worker": "brief", "status": "done", "topic_id": topic_id})
