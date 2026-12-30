@@ -1,6 +1,6 @@
 # 외부 도구(ffmpeg·ffprobe·브리핑 스크립트)가 멈췄을 때 워커가 끊고 다음 작업으로 넘어가는지 검증한다.
 import os
-import subprocess
+import signal
 import time
 
 import pytest
@@ -32,7 +32,7 @@ def hanging(tmp_path):
 
 def test_run_kills_hung_tool_and_gives_up_after_one_retry(hanging, monkeypatch):
     tool, pids = hanging
-    monkeypatch.setattr(video, "TOOL_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(video, "TOOL_TIMEOUT_SECONDS", 2)
     t0 = time.monotonic()
     with pytest.raises(video.VideoError, match="ffmpeg 응답 없음"):
         video._run([str(tool), "-y"])
@@ -45,7 +45,7 @@ def test_run_kills_hung_tool_and_gives_up_after_one_retry(hanging, monkeypatch):
 def test_run_recovers_when_only_first_attempt_hangs(tmp_path, monkeypatch):
     mark = tmp_path / "mark"
     tool = _script(tmp_path / "ffmpeg", f'[ -e "{mark}" ] && exit 0\ntouch "{mark}"\nexec sleep 30\n')
-    monkeypatch.setattr(video, "TOOL_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(video, "TOOL_TIMEOUT_SECONDS", 2)
     video._run([str(tool)])
 
 
@@ -60,7 +60,7 @@ def test_run_does_not_retry_ordinary_failure(tmp_path):
 def test_duration_times_out_on_hung_ffprobe(hanging, tmp_path, monkeypatch):
     tool, pids = hanging
     monkeypatch.setattr(video, "FFPROBE_BIN", str(tool))
-    monkeypatch.setattr(video, "PROBE_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(video, "PROBE_TIMEOUT_SECONDS", 2)
     with pytest.raises(video.VideoError, match="응답 없음"):
         video._duration(tmp_path / "a.wav")
     assert not any(_alive(int(p)) for p in pids.read_text().split())
@@ -84,7 +84,7 @@ class _Portal:
 
 def test_hung_render_fails_only_that_job_and_next_job_runs(hanging, monkeypatch):
     tool, _ = hanging
-    monkeypatch.setattr(video, "TOOL_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(video, "TOOL_TIMEOUT_SECONDS", 2)
     monkeypatch.setattr(worker.evolve, "plan_for", lambda topic: None)
     monkeypatch.setattr(worker, "make_video", lambda **kw: video._run([str(tool)]))
     monkeypatch.setattr(worker, "generate_youtube_post", lambda **kw: ("글", {}))
@@ -98,24 +98,59 @@ def test_hung_render_fails_only_that_job_and_next_job_runs(hanging, monkeypatch)
     assert not worker._current_job_file().exists()
 
 
-def test_hung_custom_brief_is_logged_and_does_not_stop_worker(monkeypatch):
-    seen = {}
+class _BriefPortal:
+    def get(self, path):
+        return {"topics": [{"id": "t1", "name": "주제"}]}
 
-    def fake_run(cmd, **kw):
-        seen.update(kw)
-        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+    def post(self, path, json=None):
+        raise AssertionError("끝나지 않은 브리핑을 완료로 회신하면 안 된다")
 
-    class Client:
-        def get(self, path):
-            return {"topics": [{"id": "t1", "name": "주제"}]}
 
-        def post(self, path, json=None):
-            raise AssertionError("시간 초과를 완료로 회신하면 안 된다")
+@pytest.fixture
+def hung_brief(tmp_path, monkeypatch):
+    """자식 프로세스를 하나 띄운 채 멈추는 가짜 브리핑 스크립트. 스크립트와 자식의 pid 를 적는다."""
+    pids = tmp_path / "pids"
+    venv_bin = tmp_path / "brief" / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    _script(venv_bin / "python", f'sleep 30 &\necho $$ $! > "{pids}"\nwait\n')
+    monkeypatch.setattr(worker, "__file__", str(tmp_path / "content" / "popory_content" / "worker.py"))
+    return pids
 
-    logs = []
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(worker, "append_log", lambda d, rec: logs.append(rec))
-    assert worker.run_custom_brief_once(Client()) is True
+
+def _wait_gone(pids, seconds=5):
+    called = [int(p) for p in pids.read_text().split()]
+    assert len(called) == 2
+    end = time.monotonic() + seconds
+    while any(_alive(p) for p in called) and time.monotonic() < end:
+        time.sleep(0.05)
+    return not any(_alive(p) for p in called)
+
+
+def test_custom_brief_limit_leaves_room_for_script_retries():
     # 스크립트 안의 claude 제한(1800초 × 3회 + 대기 240초)보다 길어야 정상 재시도를 끊지 않는다.
-    assert seen["timeout"] > 1800 * 3 + 240
+    assert worker.CUSTOM_BRIEF_TIMEOUT_SECONDS > 1800 * 3 + 240
+
+
+def test_hung_custom_brief_is_killed_with_its_children(hung_brief, monkeypatch):
+    logs = []
+    monkeypatch.setattr(worker, "CUSTOM_BRIEF_TIMEOUT_SECONDS", 2)
+    monkeypatch.setattr(worker, "append_log", lambda d, rec: logs.append(rec))
+    assert worker.run_custom_brief_once(_BriefPortal()) is True
     assert logs[-1]["status"] == "error" and "시간 초과" in logs[-1]["stderr"]
+    assert _wait_gone(hung_brief)
+
+
+def test_shutdown_during_custom_brief_kills_its_children(hung_brief, monkeypatch):
+    # 별도 프로세스 그룹이라 launchd 가 대신 정리해 주지 않는다 — 종료 신호에도 워커가 직접 끝내야 한다.
+    def interrupted(signum, frame):
+        raise worker.WorkerShutdown("SIGALRM")
+
+    old = signal.signal(signal.SIGALRM, interrupted)
+    signal.setitimer(signal.ITIMER_REAL, 2)
+    try:
+        with pytest.raises(worker.WorkerShutdown):
+            worker.run_custom_brief_once(_BriefPortal())
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    assert _wait_gone(hung_brief)

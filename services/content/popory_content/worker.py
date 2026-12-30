@@ -1126,22 +1126,28 @@ def run_custom_brief_once(client) -> bool:
     generic_script = brief_dir / "generic_brief.py"
     venv_py = brief_dir / ".venv" / "bin" / "python"
 
+    # 별도 프로세스 그룹으로 띄운다 — 시간 초과나 종료 신호 때 스크립트가 부른 claude·발행 프로세스까지 함께 끝낸다.
+    proc = subprocess.Popen(
+        [str(venv_py), str(generic_script), "--topic-id", topic_id, "--name", name, "--force"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+    )
     try:
-        result = subprocess.run(
-            [str(venv_py), str(generic_script), "--topic-id", topic_id, "--name", name, "--force"],
-            capture_output=True, text=True, timeout=CUSTOM_BRIEF_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
+        _, stderr = proc.communicate(timeout=CUSTOM_BRIEF_TIMEOUT_SECONDS)
+    except BaseException as e:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        if not isinstance(e, subprocess.TimeoutExpired):
+            raise
         append_log(LOGS_DIR, {"worker": "brief", "status": "error", "topic_id": topic_id,
                               "stderr": f"시간 초과 — {CUSTOM_BRIEF_TIMEOUT_SECONDS}초 안에 끝나지 않아 중단"})
         return True
 
-    if result.returncode == 0:
+    if proc.returncode == 0:
         append_log(LOGS_DIR, {"worker": "brief", "status": "done", "topic_id": topic_id})
         client.post(f"/api/brief/custom-topics/{topic_id}/result", json={})
     else:
         append_log(LOGS_DIR, {"worker": "brief", "status": "error", "topic_id": topic_id,
-                               "stderr": result.stderr[-500:]})
+                               "stderr": stderr[-500:]})
 
     return True
 
