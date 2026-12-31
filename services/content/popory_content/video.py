@@ -154,20 +154,20 @@ PROBE_TIMEOUT_SECONDS = 60
 TOOL_ATTEMPTS = 2
 
 
-def _run_tool(cmd: list[str], timeout: float) -> "subprocess.CompletedProcess[str]":
+def _run_tool(cmd: list[str], timeout: float, attempts: int = TOOL_ATTEMPTS) -> "subprocess.CompletedProcess[str]":
     """외부 도구를 제한 시간 안에서 돌린다. 시간을 넘기면 subprocess.run 이 프로세스를 죽이고, 다시 해 본 뒤 VideoError."""
     name = Path(cmd[0]).name
-    for attempt in range(1, TOOL_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         try:
             return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
-            print(f"[{name}] {timeout}초 동안 끝나지 않아 종료 ({attempt}/{TOOL_ATTEMPTS}) → {cmd[-1]}",
+            print(f"[{name}] {timeout}초 동안 끝나지 않아 종료 ({attempt}/{attempts}) → {cmd[-1]}",
                   file=sys.stderr, flush=True)
-    raise VideoError(f"{name} 응답 없음 — {timeout}초 제한을 {TOOL_ATTEMPTS}번 넘겨 중단했습니다.")
+    raise VideoError(f"{name} 응답 없음 — {timeout}초 제한을 {attempts}번 넘겨 중단했습니다.")
 
 
-def _run(cmd: list[str]) -> None:
-    r = _run_tool(cmd, TOOL_TIMEOUT_SECONDS)
+def _run(cmd: list[str], timeout: "float | None" = None, attempts: int = TOOL_ATTEMPTS) -> None:
+    r = _run_tool(cmd, timeout or TOOL_TIMEOUT_SECONDS, attempts)
     if r.returncode != 0:
         raise VideoError(_tool_failure(Path(cmd[0]).name, r.returncode, r.stderr, tail=400))
 
