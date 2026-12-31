@@ -32,6 +32,7 @@ LOGS_DIR = Path(__file__).resolve().parent.parent / "logs"
 ENABLED = os.environ.get("POPORY_EVOLVE", "0") == "1"
 PUBLISH = os.environ.get("POPORY_EVOLVE_PUBLISH", "0")     # 0 공개 안 함 · trial 시험 기간에 만든 것만 · 1 계속
 TRIAL_DAYS = int(os.environ.get("POPORY_EVOLVE_DAYS", "7"))
+PUBLISH_DAYS = int(os.environ.get("POPORY_EVOLVE_PUBLISH_DAYS", str(TRIAL_DAYS)))   # trial 자동 공개를 며칠째까지 할지. 대화 형식 고정 기간과 따로 늘린다
 KST = ZoneInfo("Asia/Seoul")
 ANALYTICS_URL = "https://youtubeanalytics.googleapis.com/v2/reports"
 
@@ -516,7 +517,7 @@ def trial_report(videos: "list[dict]", scores: "dict[str, dict]", plans: "dict[s
                       *[f"- {scores[v['id']]['score']:.2f} · 조회 {v['views']} · {v['title']}" for v in judged],
                       f"추정 순위는 대화 {formats['dialogue']['mean']:.2f}, 낭독 {formats['narration']['mean']:.2f}입니다.",
                       "편수가 적어 아직 확정은 아닙니다. 내일부터 형식도 성과를 보고 스스로 고릅니다.",
-                      *(["자동 공개는 오늘까지입니다. 내일부터는 비공개로 올립니다."] if PUBLISH == "trial" else []),
+                      *(["자동 공개는 오늘까지입니다. 내일부터는 비공개로 올립니다."] if PUBLISH == "trial" and PUBLISH_DAYS <= TRIAL_DAYS else []),
                       *[f"배운 점: {x['text']}" for x in lessons]])
 
 
@@ -642,7 +643,7 @@ def forget_gate(job_id: str) -> None:
 def publish(access_token: str, job_id: str, video_id: str) -> "str | None":
     """판정을 통과한 영상을 공개로 바꾸고, 정말 바뀌었는지 다시 읽어 확인한다. 이 루프의 영상이 아니면 None."""
     gate = _load(f"gates/{job_id}.json", None) if ENABLED and PUBLISH in ("1", "trial") else None
-    if gate is None or (PUBLISH == "trial" and gate["day"] > TRIAL_DAYS):
+    if gate is None or (PUBLISH == "trial" and gate["day"] > PUBLISH_DAYS):
         return None
     if gate["blockers"]:
         _log("publish_held", job=job_id, video=video_id, why=gate["blockers"])
