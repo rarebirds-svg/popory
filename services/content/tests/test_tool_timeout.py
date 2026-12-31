@@ -49,6 +49,14 @@ def test_run_recovers_when_only_first_attempt_hangs(tmp_path, monkeypatch):
     video._run([str(tool)])
 
 
+def test_run_takes_a_shorter_limit_and_more_attempts_for_one_command(hanging):
+    tool, pids = hanging
+    t0 = time.monotonic()
+    with pytest.raises(video.VideoError, match="4번"):
+        video._run([str(tool)], timeout=0.5, attempts=4)
+    assert time.monotonic() - t0 < 10 and len(pids.read_text().split()) == 4
+
+
 def test_run_does_not_retry_ordinary_failure(tmp_path):
     calls = tmp_path / "calls"
     tool = _script(tmp_path / "ffmpeg", f'echo x >> "{calls}"\necho boom >&2\nexit 1\n')

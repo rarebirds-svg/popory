@@ -33,6 +33,9 @@ ONSET_KEEP, END_KEEP = 0.12, 0.18   # 울림 앞(첫 자음)·뒤(끝소리)로 
 HEAD_KEEP, TAIL_KEEP = 0.04, 0.10   # 거기에 더 두는 여유
 QUIET_DB, VOICED_DB, VOICED_CORR = 42.0, 38.0, 0.5
 SYNTH_ATTEMPTS, SYNTH_WAIT = 3, 3.0     # 잠깐의 연결 끊김 한 번으로 영상 전체 목소리가 바뀌지 않게 쉬었다 다시 부른다
+# 2026-12-31 장면을 만들던 ffmpeg 가 세 번 멈춰 쇼츠 하나가 실패했다(600초씩 두 번). 같은 명령을 다시 돌리면 바로 끝났으므로,
+# 정상 소요(맥미니 실측 최대 6초)의 15배에서 끊고 더 여러 번 해 본다.
+SCENE_TIMEOUT_SECONDS, SCENE_ATTEMPTS = 90, 4
 
 
 def _units(narration: str) -> "list[tuple[str, str]]":
@@ -224,7 +227,8 @@ def _scene_clip(i: int, scene: "dict[str, Any]", units: "list[tuple[str, str]]",
     clip = work / f"scene_{i}.mkv"
     video._run([video.FFMPEG_BIN, "-y", *inputs, "-filter_complex", graph, "-map", f"[{prev}]", "-map", "[aout]",
                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(video.FPS), *video._x264_q(portrait),
-                "-t", f"{dur:.6f}", "-frames:v", str(total), "-c:a", "pcm_s16le", str(clip)])
+                "-t", f"{dur:.6f}", "-frames:v", str(total), "-c:a", "pcm_s16le", str(clip)],
+               timeout=SCENE_TIMEOUT_SECONDS, attempts=SCENE_ATTEMPTS)
     for p in work.glob(f"stage_{i}_*.png"):
         p.unlink(missing_ok=True)
     return clip, [(a, b, sent) for (a, b), (_, sent) in zip(spans, units)]
