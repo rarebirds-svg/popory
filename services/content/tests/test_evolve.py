@@ -173,6 +173,12 @@ def test_publish_only_when_switched_on_and_gate_passed(monkeypatch):
     assert puts == [{"id": "V", "status": {"license": "youtube", "privacyStatus": "public"}}]
     evolve.forget_gate("ok")
     assert evolve.publish("tok", "ok", "V") is None
+    # 자동 공개 기간만 따로 늘린다 — 마지막 날까지는 공개하고 다음 날부터는 손대지 않는다.
+    monkeypatch.setattr(evolve, "PUBLISH", "trial")
+    monkeypatch.setattr(evolve, "PUBLISH_DAYS", 21)
+    for day, want in ((21, "public"), (22, None)):
+        evolve._save("gates/late.json", {"blockers": [], "title": "t", "day": day})
+        assert evolve.publish("tok", "late", "V") == want
 
 
 class _Portal:
