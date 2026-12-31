@@ -578,13 +578,14 @@ def fact_check(scenes: "list[dict]", meta: "dict[str, Any]", job_id: str, run=ru
         meta["fact_check"] = {"publish": False, "issues": [f"검수 실패: {str(e)[:160]}"]}
         return
     fixes = [{k: str(f.get(k) or "") for k in ("from", "to", "reason")} for f in got.get("fixes") or [] if isinstance(f, dict)]
-    fixes = [f for f in fixes if f["from"] and f["to"] and "\n" not in f["from"] + f["to"]]
-    applied = apply_fixes(scenes, meta, fixes)
+    # 형식이 안 맞아 넣을 수 없는 고침(여러 줄, 빈 to)도 아래에서 '못 고친 것'으로 센다 — 조용히 버리면 틀린 말이 공개된다.
+    fixes = [f for f in fixes if f["from"]]
+    applied = apply_fixes(scenes, meta, [f for f in fixes if f["to"] and "\n" not in f["from"] + f["to"]])
     issues = [str(x)[:200] for x in got.get("issues") or []][:8]
     # 고치라고 한 대목을 대본에서 못 찾았으면 틀린 말이 남아 있다는 뜻이다.
     lost = len(fixes) - len(applied)
     if lost:
-        issues.append(f"고칠 대목 {lost}곳을 대본에서 찾지 못함")
+        issues.append(f"고칠 대목 {lost}곳을 대본·화면 글에 넣지 못함")
     meta["fact_check"] = {"publish": got["publish"] and not lost, "checked": len(got["checked"]), "issues": issues,
                           "fixes": [{**f, "reason": f["reason"][:120]} for f in applied][:15]}
 
