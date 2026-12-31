@@ -107,7 +107,7 @@ def test_fact_check_failure_blocks_and_unfound_fix_blocks():
 
     def reply(src):
         return lambda **k: k["parse"]('<fact_check>' + json.dumps(
-            {"publish": True, "checked": ["a"], "issues": [], "fixes": [{"from": src, "to": "1969년", "reason": "r"}]}) + '</fact_check>')
+            {"publish": True, "checked": ["a"], "issues": [], "fixes": [{"from": src, "to": "1969년", "reason": "r", "source": "https://example.org/a"}]}) + '</fact_check>')
     evolve.fact_check(scenes, meta, "j", run=reply("1968년"))
     assert meta["fact_check"]["publish"] is True and "1969년" in scenes[0]["narration"]
     evolve.fact_check(scenes, meta, "j", run=reply("없는 말"))
@@ -115,6 +115,32 @@ def test_fact_check_failure_blocks_and_unfound_fix_blocks():
     # 여러 줄에 걸쳐 적어 넣을 수 없는 고침을 조용히 버리고 공개하지 않는다
     evolve.fact_check(scenes, meta, "j", run=reply("주인: 1969년에\n손님: 네"))
     assert meta["fact_check"]["publish"] is False
+
+
+def test_fact_fix_without_source_is_not_applied_and_holds():
+    # 2026-12-26 버핏 쇼츠: 1985년 서한에 실제로 있는 말을 "확인되지 않았다"며 다른 문장으로 바꿨다.
+    line = "주인: 더 일찍 못 그만둔 게 자기 탓이라고 썼죠."
+
+    def reply(source, **extra):
+        return lambda **k: k["parse"]('<fact_check>' + json.dumps({"publish": True, "checked": ["a"], "issues": [], **extra, "fixes": [
+            {"from": "자기 탓이라고 썼죠", "to": "헛수고였다고 썼죠", "reason": "확인되지 않음", "source": source}]}) + '</fact_check>')
+    for source in ("", "검색으로 확인", None):
+        scenes, meta = [{"caption": "c", "narration": line}], {}
+        evolve.fact_check(scenes, meta, "j", run=reply(source))
+        assert scenes[0]["narration"] == line
+        assert meta["fact_check"]["publish"] is False and meta["fact_check"]["fixes"] == []
+    scenes, meta = [{"caption": "c", "narration": line}], {}
+    evolve.fact_check(scenes, meta, "j", run=reply("https://example.org/letter"))
+    assert "헛수고였다고" in scenes[0]["narration"] and meta["fact_check"]["fixes"][0]["source"] == "https://example.org/letter"
+
+
+def test_unverified_claims_are_recorded_but_do_not_change_the_script():
+    scenes, meta = [{"caption": "c", "narration": "주인: 13권을 남겼죠."}], {}
+    evolve.fact_check(scenes, meta, "j", run=lambda **k: k["parse"]('<fact_check>' + json.dumps(
+        {"publish": True, "checked": ["a"], "issues": [], "unverified": [{"text": "13권", "tried": "백과"}, "x"], "fixes": []})
+        + '</fact_check>'))
+    assert meta["fact_check"]["publish"] is True and scenes[0]["narration"] == "주인: 13권을 남겼죠."
+    assert meta["fact_check"]["unverified"] == [{"text": "13권", "tried": "백과"}]
 
 
 class _Resp:
