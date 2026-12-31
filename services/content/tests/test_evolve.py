@@ -112,6 +112,9 @@ def test_fact_check_failure_blocks_and_unfound_fix_blocks():
     assert meta["fact_check"]["publish"] is True and "1969년" in scenes[0]["narration"]
     evolve.fact_check(scenes, meta, "j", run=reply("없는 말"))
     assert meta["fact_check"]["publish"] is False
+    # 여러 줄에 걸쳐 적어 넣을 수 없는 고침을 조용히 버리고 공개하지 않는다
+    evolve.fact_check(scenes, meta, "j", run=reply("주인: 1969년에\n손님: 네"))
+    assert meta["fact_check"]["publish"] is False
 
 
 class _Resp:

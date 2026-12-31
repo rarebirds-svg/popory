@@ -66,8 +66,13 @@ def _parse_fixes(stdout: str) -> list[dict[str, str]]:
     return out[:MAX_FIXES]
 
 
+# 화면 글(그림판·카드)을 검수기에 보여 줄 때 칸 사이에 넣는 구분. 검수기는 이 모양 그대로 고칠 곳을 적어 온다.
+SEP = " / "
+ON_SCREEN = (("board", "그림판"), ("card", "카드"))
+
+
 def _board_texts(node: Any) -> list[str]:
-    """그림판(대화 영상)에 적히는 글자들. type 은 글자가 아니라 종류라 뺀다."""
+    """그림판·카드에 적히는 글자들. type 은 글자가 아니라 종류라 뺀다."""
     if isinstance(node, dict):
         return [t for k, v in node.items() if k != "type" for t in _board_texts(v)]
     if isinstance(node, list):
@@ -81,33 +86,85 @@ def _script_text(scenes: list[dict[str, Any]], meta: dict[str, Any]) -> str:
     for i, s in enumerate(scenes, 1):
         lines.append(f"[장면 {i} 헤드라인] {s.get('caption', '')}")
         lines.append(f"[장면 {i} 내레이션] {s.get('narration', '')}")
-        card = s.get("card")
-        if isinstance(card, dict):
-            body = card.get("text") or " / ".join(card.get("items", []))
-            lines.append(f"[장면 {i} 카드] {card.get('title') or ''} {body}".strip())
-        if isinstance(s.get("board"), dict):
-            lines.append(f"[장면 {i} 그림판] {' / '.join(_board_texts(s['board']))}")
+        for key, name in ON_SCREEN:
+            if isinstance(s.get(key), dict):
+                lines.append(f"[장면 {i} {name}] {SEP.join(_board_texts(s[key]))}")
         lines.append("")
     return "\n".join(lines)
+
+
+def _refill(node: Any, texts: "list[str]") -> Any:
+    """글자 칸을 _board_texts 와 같은 순서로 texts 의 값으로 채운다(texts 를 앞에서부터 소모한다)."""
+    if isinstance(node, dict):
+        return {k: v if k == "type" else _refill(v, texts) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_refill(v, texts) for v in node]
+    return texts.pop(0) if isinstance(node, str) and node else node
+
+
+def _rebuild(node: dict[str, Any], texts: "list[str]") -> "dict[str, Any] | None":
+    """칸 구분째 고친 글을 그림판·카드로 되돌린다. 칸 수가 달라졌으면 항목을 늘리거나 줄이고, 맞출 수 없으면 None."""
+    if len(texts) == len(_board_texts(node)):
+        return _refill(node, list(texts))
+    title, rest = ([texts[0]], texts[1:]) if node.get("title") else ([], texts)
+    head = {**node, **({"title": title[0]} if title else {})}
+    if node.get("type") in ("timeline", "route") and len(rest) >= 4 and len(rest) % 2 == 0:
+        return {**head, "items": [{"when": w, "what": x} for w, x in zip(rest[::2], rest[1::2])]}
+    if node.get("type") == "keypoints" and len(rest) >= 2:
+        return {**head, "items": list(rest)}
+    return None
+
+
+def _drawable(key: str, node: dict[str, Any]) -> bool:
+    """렌더가 글자를 자르거나 항목을 빠뜨리지 않고 그대로 그릴 수 있는가(예: 숫자 그림판인데 숫자가 없어짐, 너무 긺)."""
+    from popory_content.stage import normalize_board
+    from popory_content.video_contract import normalize_card
+    drawn = (normalize_board if key == "board" else normalize_card)(node)
+    return drawn is not None and _board_texts(drawn) == [t.strip('"“”') for t in _board_texts(node)]
+
+
+def _fix_on_screen(scenes: list[dict[str, Any]], src: str, dst: str) -> bool:
+    """여러 칸에 걸친 고침("숫자 / 설명")을 그림판·카드에 넣는다. 한 곳이라도 고쳤으면 True.
+
+    검수기는 칸들이 SEP 로 이어진 한 줄을 보고 고칠 곳을 적는데, 실제 글자는 칸마다 따로라 한 칸씩 바꾸면 못 찾는다.
+    고친 글을 그림판에 담을 수 없으면 그림판을 뺀다 — 틀렸다고 판정한 글을 화면에 남기지 않는다."""
+    hit = False
+    for s in scenes:
+        for key, _ in ON_SCREEN:
+            node = s.get(key)
+            if not isinstance(node, dict):
+                continue
+            texts = _board_texts(node)
+            line = SEP.join(texts)
+            if src not in line or any(src in t or SEP in t for t in texts):
+                continue   # 한 칸 안의 고침은 apply_fixes 가 칸마다 바꾼다
+            fixed = _rebuild(node, [t.strip() for t in line.replace(src, dst).split(SEP) if t.strip()])
+            if fixed and _drawable(key, fixed):
+                s[key] = fixed
+            else:
+                s.pop(key)
+            hit = True
+    return hit
 
 
 def apply_fixes(scenes: list[dict[str, Any]], meta: dict[str, Any],
                 fixes: list[dict[str, str]]) -> list[dict[str, str]]:
     """치환을 장면·메타에 적용하고 **실제로 적용된** 항목만 돌려준다. 원본에 없는 from 은 무시 —
-    검수기가 지어낸 문자열로 엉뚱한 곳을 바꾸는 걸 막는다."""
-    corpus = _script_text(scenes, meta)
-    applied: list[dict[str, str]] = []
-    for fx in fixes:
-        src = fx["from"]
-        if len(src) < 2 or src not in corpus:
-            continue
-        applied.append(fx)
+    검수기가 지어낸 문자열로 엉뚱한 곳을 바꾸는 걸 막는다.
+
+    대본 줄에 from 이 보인다는 것만으로 적용됐다고 치지 않는다 — 화면 글은 칸으로 나뉘어 있어 보여도 못 바꿀 수 있다."""
+    before = _script_text(scenes, meta)
+    usable = [fx for fx in fixes if len(fx["from"]) >= 2 and fx["from"] in before]
+    # 칸에 걸친 고침을 먼저 넣는다. 한 칸짜리 고침이 먼저 글자를 바꾸면 이어진 문구를 찾지 못한다.
+    done = {i for i, fx in enumerate(usable) if "/" in fx["from"] and _fix_on_screen(scenes, fx["from"], fx["to"])}
 
     def sub(text: Any) -> Any:
         if not isinstance(text, str):
             return text
-        for fx in applied:
-            text = text.replace(fx["from"], fx["to"])
+        for i, fx in enumerate(usable):
+            if fx["from"] in text:
+                text = text.replace(fx["from"], fx["to"])
+                done.add(i)
         return text
 
     def sub_board(node: Any) -> Any:
@@ -115,25 +172,21 @@ def apply_fixes(scenes: list[dict[str, Any]], meta: dict[str, Any],
             return {k: v if k == "type" else sub_board(v) for k, v in node.items()}
         return [sub_board(v) for v in node] if isinstance(node, list) else sub(node)
 
-    if applied:
+    if usable:
         for s in scenes:
-            if isinstance(s.get("board"), dict):
-                s["board"] = sub_board(s["board"])
+            for key, _ in ON_SCREEN:
+                if isinstance(s.get(key), dict):
+                    s[key] = sub_board(s[key])
             s["caption"] = sub(s.get("caption"))
             s["narration"] = sub(s.get("narration"))
-            card = s.get("card")
-            if isinstance(card, dict):
-                for k in ("text", "source", "title"):
-                    if k in card:
-                        card[k] = sub(card[k])
-                if isinstance(card.get("items"), list):
-                    card["items"] = [sub(x) for x in card["items"]]
         for k in ("title", "description", "thumbnail_copy"):
             if k in meta:
                 meta[k] = sub(meta[k])
         if isinstance(meta.get("tags"), list):
             meta["tags"] = [sub(t) for t in meta["tags"]]
-    return applied
+    # 앞의 고침이 같은 문장을 먼저 바꿔 from 이 사라진 경우는 고쳐진 것으로 본다. 아직 보이면 고치지 못한 것이다.
+    after = _script_text(scenes, meta)
+    return [fx for i, fx in enumerate(usable) if i in done or fx["from"] not in after]
 
 
 def review_script(scenes: list[dict[str, Any]], meta: dict[str, Any], *,
