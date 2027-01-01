@@ -407,17 +407,45 @@ def test_blog_steps_search_registered_posts_before_writing(tmp_path):
         assert text.index("0. ") < text.index("1. ")
         assert '"existing": true' in text and "비공개 글까지" in text
         assert "확인하지 못했으면 등록하지 않고" in text
+        assert '0건이면 책 이름(주제: "돈의 심리학")' in text   # 띄어쓰기·기호가 바뀐 제목은 전체 제목 검색에 안 걸린다
     # 커뮤니티 글에는 제목이 없다 — 블로그용 단계를 넣지 않는다
     assert '"existing": true' not in pb.build_instructions(_task("youtube-community", "youtube-post"), tmp_path / "j1.txt")
 
 
-def test_existing_post_is_done_even_when_public():
+def test_blog_steps_without_blog_url_still_search_first(tmp_path):
+    task = _task("tistory")
+    task["target"]["blog_url"] = None
+    text = pb.build_instructions(task, tmp_path / "j1.html")
+    assert "'글 관리' 의 제목 검색에서" in text and "None" not in text
+
+
+def test_prompts_leave_existing_posts_untouched():
+    """'항상 비공개' 규칙이 사람이 공개해 둔 글까지 되돌리게 하면 안 되고, 이어 말할 때 방금 쓴 글을
+    있던 글로 보고해 공개 검사를 피하게 해서도 안 된다."""
+    assert "이미 있던 글에는 적용하지 않습니다" in pb.SYSTEM_PROMPT
+    assert "이 세션에서 쓴 글" in pb.FOLLOWUP_PROMPT and "existing" in pb.FOLLOWUP_PROMPT
+
+
+def test_existing_flag_does_not_silence_public_alarm_elsewhere():
+    """공개 검사를 건너뛰는 건 블로그의 명시적인 true 뿐이다."""
+    def report(existing):
+        return lambda **kw: kw["parse"]('<publish_result>{"ok": true, "existing": %s, "url": "u", '
+                                        '"visibility": "public", "body_chars": 20}</publish_result>' % existing)
+    for task, existing in ((_task("youtube-community", "youtube-post"), "true"), (_task("tistory"), '"true"')):
+        r = pb.publish(task, runner=report(existing))
+        assert r["status"] == "failed" and "즉시 확인" in r["error"]
+
+
+def test_existing_post_is_done_even_when_public(tmp_path):
     """이미 있던 글은 사람이 공개로 바꿨을 수 있다 — 새로 공개 게시한 사고로 보지 않고 그 주소로 마친다."""
     def report(payload):
         return lambda **kw: kw["parse"](f"<publish_result>{payload}</publish_result>")
     r = pb.publish(_task("tistory"), runner=report(
         '{"ok": true, "existing": true, "url": "https://me.tistory.com/9", "visibility": "public", "body_chars": 20}'))
     assert r == {"status": "done", "url": "https://me.tistory.com/9"}
+    # 지난 시도가 실수로 공개한 글일 수도 있으니 공개 범위를 로그에 남긴다
+    log = "".join(f.read_text(encoding="utf-8") for f in (tmp_path / "logs").glob("*.log"))
+    assert '"publish_existing"' in log and '"visibility": "public"' in log
     # 있던 글의 본문이 비었으면 여전히 사람이 채워야 한다
     r = pb.publish(_long_task(), runner=report(
         '{"ok": true, "existing": true, "url": "https://me.tistory.com/9", "visibility": "private", "body_chars": 0}'))

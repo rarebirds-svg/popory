@@ -107,7 +107,7 @@ SYSTEM_PROMPT = """당신은 사용자의 브라우저를 대신 조작해 글�
 
 절대 규칙:
 - **본문이 들어갔는지 확인하기 전에는 성공이 아닙니다.** 편집기에 본문을 넣은 뒤, 그리고 발행한 뒤 그 글을 열어, 본문이 실제로 보이는지 두 번 확인합니다. 제목과 태그만 들어가고 본문이 빈 글이 "완료" 로 보고된 적이 있습니다(2026-09-05). 본문이 비었으면 발행하지 말고 `ok: false`, `reason: "editor_error"` 로 보고합니다.
-- **공개로 게시하지 않습니다.** 공개 범위는 항상 '비공개'(없으면 지시된 대체 방식)로 두고, 확인 후에만 등록합니다.
+- **공개로 게시하지 않습니다.** 공개 범위는 항상 '비공개'(없으면 지시된 대체 방식)로 두고, 확인 후에만 등록합니다. 이 규칙은 새로 쓰는 글의 것이라 **이미 있던 글에는 적용하지 않습니다** — 그 글은 공개여도 손대지 않고 있는 그대로 보고합니다.
 - 같은 글을 두 번 올리지 않습니다. 블로그는 쓰기 전에 **이미 등록된 글**(비공개 포함)에 같은 제목이 있는지 먼저 찾고, 있으면 새로 쓰지 않습니다. 등록된 글은 없고 임시저장·초안 목록에 같은 제목이 있으면 그것을 이어서 씁니다.
 - 본문을 요약하거나 고치지 않습니다. 주어진 제목·본문·태그를 그대로 씁니다(편집기가 못 받는 서식만 조정).
 - 브라우저 에이전트가 진행 상황을 여러 번 보고하면 **끝날 때까지 기다립니다.** 중간 보고만 하고 응답을 끝내지 않습니다.
@@ -216,6 +216,7 @@ FOLLOWUP_PROMPT = """알림은 오지 않습니다. 이 세션은 비대화형�
 2. 등록된 글을 열어 본문이 실제로 보이는지 확인하고 글자 수를 셉니다.
 3. 확인이 끝나면 <publish_result> 태그 하나로만 답합니다.
 
+쓰기 전에 이미 있던 글을 찾아 새로 쓰지 않았다면 `"existing": true` 를 함께 적습니다. **이 세션에서 쓴 글에는 넣지 않습니다.**
 확인이 안 되면 추측하지 말고 ok:false 로, 어디까지 했고 무엇을 못 봤는지 note 에 적으십시오.
 글이 이미 올라갔다면 그 주소를 note 에 꼭 남깁니다 — 그래야 사람이 찾아갈 수 있습니다."""
 
@@ -269,16 +270,17 @@ def youtube_schedule_at(now: datetime | None = None) -> datetime:
     return at
 
 
-def _existing_post_step(title: str, where: str) -> str:
+def _existing_post_step(title: str, topic: str, where: str) -> str:
     """블로그 쓰기 전 중복 확인 단계. 실패로 남은 글도 사람이 임시저장을 이어 등록하면 블로그에는 있다 —
     2027-01-01 대조에서 실패 기록 33건 중 27건이 그랬고, 그대로 재시도하면 같은 글이 또 올라간다."""
     return (f"0. **쓰기 전에** {where} 제목이 \"{title}\" 인 글이 이미 있는지 **비공개 글까지** 찾습니다. "
+            f"0건이면 책 이름(주제: \"{topic}\")으로 한 번 더 찾습니다. "
             "띄어쓰기·따옴표 모양만 다르면 같은 제목이고, 책만 같고 제목이 다르면 다른 글입니다. "
-            "이미 있으면 **새로 쓰지도, 그 글을 고치거나 공개 범위를 바꾸지도 않고**, 그 글을 열어 본문 글자 수만 센 뒤 "
+            "이미 있으면 **새로 쓰지도, 그 글을 고치거나 공개 범위를 바꾸지도 않고**, 그 글을 편집기가 아닌 보기 화면으로 열어 본문 글자 수만 센 뒤 "
             '<publish_result>{"ok": true, "existing": true, "url": "있던 글 주소", "visibility": "그 글의 공개 범위", '
             '"body_chars": 1234}</publish_result> 로 끝냅니다. '
             "`existing` 은 이번에 새로 쓴 글에는 절대 넣지 않습니다. 목록을 **확인하지 못했으면 등록하지 않고** "
-            "ok:false 로 보고합니다. 없을 때만 1번으로 갑니다.")
+            "ok:false, reason=other 로 보고합니다. 없을 때만 글쓰기 페이지를 열고 1번으로 갑니다.")
 
 
 def build_instructions(task: dict[str, Any], body_path: Path, *, now: datetime | None = None) -> str:
@@ -294,8 +296,8 @@ def build_instructions(task: dict[str, Any], body_path: Path, *, now: datetime |
             "\"완료되면 알림을 받겠다\" 고 응답을 끝내지 마십시오.", ""]
     if kind == "naver":
         steps = [
-            f"대상: 네이버 블로그 {task['target'].get('blog_url') or 'https://blog.naver.com'} (글쓰기 페이지로 이동).",
-            _existing_post_step(title, "블로그 관리의 글 목록(또는 로그인한 상태의 블로그 안 검색)에서"),
+            f"대상: 네이버 블로그 {task['target'].get('blog_url') or 'https://blog.naver.com'}.",
+            _existing_post_step(title, task["topic"], "블로그 관리의 글 목록(또는 로그인한 상태의 블로그 안 검색)에서"),
             "1. 제목 칸에 제목을 입력합니다.",
             "2. 본문은 HTML 입니다. 스마트에디터는 HTML 붙여넣기를 받지 않으므로 문단·목록·인용은 각각 대응 서식으로 옮겨 넣습니다. **모든 <h2>/<h3> 는 반드시 상단 툴바 '본문' 드롭다운에서 '소제목' 스타일을 지정**합니다 — 본문 텍스트에 굵게만 적용한 것은 소제목이 아니며 검색 노출(스마트블록)에서 빠집니다. 소제목 개수가 원고의 h2/h3 개수와 같은지 셉니다. 유튜브 iframe 은 '동영상' 로 링크만 삽입합니다. 넣을 수 없는 요소는 건너뛰고 note 에 적습니다.",
             "3. <figure> 의 이미지는 '사진 → URL' 로 삽입한 뒤, 사진을 선택해 **'사진 설명 입력' 란에 원고의 alt 텍스트를 그대로 입력**하고, figcaption 의 설명·출처를 사진 아래 캡션으로 붙입니다. 사진 설명이 비면 네이버 이미지 검색 유입이 없으므로 한 장도 비워 두지 않습니다.",
@@ -308,8 +310,8 @@ def build_instructions(task: dict[str, Any], body_path: Path, *, now: datetime |
         where = (f"{blog_url}/manage/posts/?searchType=title&searchKeyword={quote(title, safe='')} 를 열어"
                  if blog_url else "관리자 '글 관리' 의 제목 검색에서")
         steps = [
-            f"대상: 티스토리 {task['target'].get('blog_url') or 'https://www.tistory.com'} 의 관리자 글쓰기 페이지.",
-            _existing_post_step(title, where),
+            f"대상: 티스토리 {task['target'].get('blog_url') or 'https://www.tistory.com'} 의 관리자 페이지.",
+            _existing_post_step(title, task["topic"], where),
             "1. **본문을 넣기 전에 먼저** 편집기를 'HTML' 모드로 전환합니다. 내용을 넣은 뒤에 모드를 바꾸면 본문이 지워집니다.",
             "2. 제목 칸에 제목을 입력합니다.",
             "3. HTML 모드 편집 영역에 본문 HTML 을 그대로 넣습니다. 한 번에 붙여넣기가 안 되면 나눠 넣되, **넣은 뒤 편집기에 실제로 남아 있는지 눈으로 확인합니다.** 티스토리 HTML 모드는 코드 편집기라 붙여넣기가 조용히 실패하는 일이 잦습니다.",
@@ -375,10 +377,14 @@ def publish(task: dict[str, Any], *, runner=None, call=run_claude_cli_once) -> d
         return {"status": "failed", "error": msg[:500]}
     if result.get("ok"):
         url = str(result.get("url") or "")[:2000]
-        existing = result.get("existing") is True
+        existing = result.get("existing") is True and task["target"]["kind"] in ("naver", "tistory")
         if existing and not url:
             return {"status": "failed", "error": "이미 등록된 글이 있다고 했지만 주소가 없습니다 — 블로그 글 목록을 확인하세요"}
-        # 이미 있던 글(existing)은 사람이 검수하고 공개로 바꿨을 수 있어 아래 검사에서 뺀다.
+        if existing:
+            # 사람이 검수하고 공개로 바꿨을 수 있어 아래 공개 검사에서 뺀다. 지난 시도가 실수로 공개한
+            # 글과는 구분할 수 없으므로 공개 범위를 로그에 남긴다.
+            append_log(LOGS_DIR, {"worker": "content", "status": "publish_existing", "job": task["job_id"],
+                                  "url": url, "visibility": result.get("visibility")})
         # 이 검사의 목적은 **공개 게시**를 잡는 것이다. 에이전트가 '예약'·'비공개' 처럼 한글로 적어도
         # 공개는 아니므로 통과시킨다 — 표기 차이로 성공한 예약을 실패로 돌리면 사람이 헛수고를 한다.
         if not existing and str(result.get("visibility") or "private").strip().lower() not in ("private", "scheduled", "비공개", "예약"):
