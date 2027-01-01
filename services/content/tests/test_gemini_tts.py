@@ -624,3 +624,6 @@ def test_extra_speech_flags_only_long_and_slow_responses():
     # 긴 묶음에 지시문 40초(3000자, 272+40초 → 9.6자/초) → 걸림
     assert g.extra_speech(_plain_speech(3000 / 11.0 + 40), rate, 3000)
     assert g.extra_speech(b"", rate, 10) is None
+    # structured 는 평소에도 느리다(2027-01-01 롱폼 2,731자 289초) — 그대로 통과시키되, 40초가 덧붙으면 여전히 거른다.
+    assert g.extra_speech(_plain_speech(2731 / 9.44), rate, 2731) and g.extra_speech(_plain_speech(2731 / 9.44), rate, 2731, "structured") is None
+    assert g.extra_speech(_plain_speech(2731 / 9.44 + 40), rate, 2731, "structured")
