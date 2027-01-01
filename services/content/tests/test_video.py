@@ -1972,9 +1972,9 @@ def test_render_video_gemini_discards_response_with_extra_speech(monkeypatch, tm
     calls, formats = [], []
     good = _fake_gemini([])
 
-    def synth(text, voice, fmt=None):
+    def synth(text, voice, fmt=None, turn_style=None):
         calls.append(text)
-        formats.append(fmt)
+        formats.append((fmt, turn_style))
         pcm, rate = good(text, voice)
         if len(calls) == 1:                         # 첫 응답만 대본 앞에 40초짜리 말이 붙었다
             return _pcm_with_pauses(parts=(40.0,)) + pcm, rate
@@ -1986,7 +1986,8 @@ def test_render_video_gemini_discards_response_with_extra_speech(monkeypatch, tm
               {"caption": "b", "narration": "다음 장면 첫 문장. 그리고 끝 문장."}]
     video.render_video(scenes, job_id="gemini_extra", voice="gemini-3.8-flash-tts/Iapetus", tts_stats=stats)
     assert len(calls) == 2 and stats["gemini_requests"] == 2
-    assert formats == [None, "structured"]          # 다시 받을 땐 읽을 지시문이 없는 형식으로
+    assert formats == [(None, None), ("structured", "")]      # 다시 받을 땐 연출 한 줄까지 뺀 형식으로
+    assert len(list((video.TMP / "video_gemini_extra").glob("gemini_req_*.wav"))) == 2    # 버린 응답도 남는다
     assert "engine_fallback" not in stats and stats["used_voice"].startswith("gemini-")
     assert stats["extra_speech"][0]["scenes"] == [0, 1] and stats["extra_speech"][0]["excess_s"] > 30
     meta = video.tts_meta("gemini-3.8-flash-tts/Iapetus", stats)
@@ -1999,7 +2000,7 @@ def test_render_video_gemini_extra_speech_every_time_falls_back(monkeypatch, tmp
     _gemini_stub(monkeypatch, tmp_path, video, gemini_tts)
     calls = []
     monkeypatch.setattr(gemini_tts, "synthesize_scene",
-                        lambda text, voice, fmt=None: calls.append(text) or (_pcm_with_pauses(parts=(40.0,)), 24000))
+                        lambda text, voice, **_: calls.append(text) or (_pcm_with_pauses(parts=(40.0,)), 24000))
     monkeypatch.setattr(video, "synthesize", lambda text, voice=None: b"AUDIO")
     stats = {}
     video.render_video([{"caption": "a", "narration": "하나입니다."}, {"caption": "b", "narration": "둘입니다."}],

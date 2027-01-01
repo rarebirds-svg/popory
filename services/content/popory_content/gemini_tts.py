@@ -463,6 +463,9 @@ MIN_SENTENCE_S = 0.5    # 아무리 짧은 문장("네.")도 이만큼은 걸린
 # 2026-12-05~19 기록(장면 발화 기준 글자/초): 롱폼 정상 10.4~11.9, 쇼츠 정상 9.3~10.9 / 문제 롱폼 앞 묶음 9.7~9.9,
 # 문제 쇼츠 6.0~6.4, 문제 단일 장면 4.4~5.8.
 REF_CPS = float(os.environ.get("POPORY_GEMINI_TTS_REF_CPS", "11.0"))
+# structured 는 더 천천히 읽는다 — 2027-01-01 덧붙은 말이 없던 쇼츠가 9.2자/초였고, 같은 날 롱폼(9.4·9.6자/초)은 위 기준으로
+# 50초쯤 남는다고 잘못 걸러져 예비 음성으로 나갔다. 형식마다 평소 속도를 따로 둔다.
+REF_CPS_STRUCTURED = float(os.environ.get("POPORY_GEMINI_TTS_REF_CPS_STRUCTURED", "9.2"))
 NOTES_READ_EXCESS_S = float(os.environ.get("POPORY_GEMINI_TTS_EXCESS_S", "20"))
 NOTES_READ_SLOW_RATIO = float(os.environ.get("POPORY_GEMINI_TTS_SLOW_RATIO", "0.92"))
 # 지시문을 읽은 것으로 보이는 응답을 버리고 다시 받는 횟수. 다 실패하면 GeminiTTSError(호출측이 영상 전체를 폴백).
@@ -680,14 +683,15 @@ def speech_seconds(pcm: bytes, rate: int) -> float:
     return sum(1 for q in flags if not q) * FRAME_MS / 1000
 
 
-def extra_speech(pcm: bytes, rate: int, chars: int) -> "dict | None":
+def extra_speech(pcm: bytes, rate: int, chars: int, fmt: "str | None" = None) -> "dict | None":
     """요청 하나의 발화가 대본보다 눈에 띄게 길면(지시문을 읽었거나 없는 말을 붙였다) {초, 글자/초, 남는 초}, 아니면 None."""
     sec = speech_seconds(pcm, rate)
     if sec <= 0 or chars <= 0:
         return None
+    ref = REF_CPS_STRUCTURED if (fmt or REQUEST_FORMAT) == "structured" else REF_CPS
     cps = chars / sec
-    excess = sec - chars / REF_CPS
-    if excess > NOTES_READ_EXCESS_S and cps < REF_CPS * NOTES_READ_SLOW_RATIO:
+    excess = sec - chars / ref
+    if excess > NOTES_READ_EXCESS_S and cps < ref * NOTES_READ_SLOW_RATIO:
         return {"speech_s": round(sec, 1), "cps": round(cps, 2), "excess_s": round(excess, 1)}
     return None
 

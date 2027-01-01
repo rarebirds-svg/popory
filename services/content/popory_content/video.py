@@ -1559,15 +1559,22 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
         chars = sum(sum(weights[i]) for i in grp)
         for attempt in range(gemini_tts.NOTES_READ_RETRIES + 1):
             # 2026-12-20~24 매일 세 번 모두 지시문을 읽어 영상이 전부 예비 음성으로 내려갔다 — 같은 형식으로 다시 보내면
-            # 또 읽는다. 다시 받을 땐 읽을 지시문이 아예 없는 형식(structured)으로 바꾼다.
+            # 또 읽는다. 다시 받을 땐 읽을 지시문이 아예 없는 형식으로 바꾼다 — structured 도 연출 한 줄이 장면마다 붙으면
+            # 읽을 거리가 남으므로(2027-01-01 세 번 모두 탈락) 그 줄까지 뺀다.
             if attempt:
                 extra_format = "structured"      # 뒤 묶음도 처음부터 이 형식으로 받는다
-            args = {**(request or {}), **({"fmt": extra_format} if extra_format else {})}
+            args = {**(request or {}), **({"fmt": extra_format, "turn_style": ""} if extra_format else {})}
             pcm, rate = gemini_tts.synthesize_scene("\n\n".join(texts[i] for i in grp), voice, **args)
             requests_made += 1
+            # 응답 원본을 남긴다 — 모델의 자연 숨 길이·장면별 목소리를 나중에 요청 없이 다시 잴 수 있게(작업 폴더라 곧 지워진다).
+            # 버리는 응답도 남긴다 — 정말 없는 말을 읽었는지는 들어 봐야 안다.
+            try:
+                gemini_tts.write_wav(pcm, rate, work / f"gemini_req_{requests_made}.wav")
+            except OSError:
+                pass
             # 모델이 연출 지시문까지 읽었거나 없는 말을 붙였다 — 정렬은 이걸 문장으로 착각해 자막을 밀어 버리므로
             # 이 응답은 쓰지 않고 다시 받는다(meta.tts.extra_speech 에 남긴다).
-            extra = gemini_tts.extra_speech(pcm, rate, chars)
+            extra = gemini_tts.extra_speech(pcm, rate, chars, args.get("fmt"))
             if extra is None:
                 break
             tts_stats.setdefault("extra_speech", []).append({"scenes": [grp[0], grp[-1]], **extra})
@@ -1575,11 +1582,6 @@ def _gemini_scene_audio(scenes: list[dict[str, Any]], voice: str, work: Path,
             raise gemini_tts.GeminiTTSError(
                 f"대본에 없는 말이 계속 섞임(장면 {grp[0]}~{grp[-1]}, {gemini_tts.NOTES_READ_RETRIES + 1}회) — "
                 "연출 지시문을 읽었을 수 있다")
-        # 응답 원본을 남긴다 — 모델의 자연 숨 길이·장면별 목소리를 나중에 요청 없이 다시 잴 수 있게(작업 폴더라 곧 지워진다)
-        try:
-            gemini_tts.write_wav(pcm, rate, work / f"gemini_req_{requests_made}.wav")
-        except OSError:
-            pass
         return pcm, rate
 
     try:
