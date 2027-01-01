@@ -391,3 +391,37 @@ def test_usage_limit_in_session_path_still_defers(tmp_path):
     def call(**kw):
         raise GenerateError("claude CLI 사용량 한도: You've hit your session limit · resets 11pm (Asia/Seoul)")
     assert pb.publish(_task(), call=call)["status"] == "deferred"
+
+
+def test_blog_steps_search_registered_posts_before_writing(tmp_path):
+    """실패로 남은 글이 다른 경로로 이미 올라가 있으면 재시도가 중복을 만든다(2027-01-01 확인 27건).
+    임시저장뿐 아니라 등록된 글을 비공개까지 먼저 찾고, 못 찾아봤으면 등록하지 않는다."""
+    task = _task("tistory")
+    task["target"]["blog_url"] = "https://me.tistory.com/"
+    task["title"] = "노동·작업: 삶 & 조건"
+    tistory = pb.build_instructions(task, tmp_path / "j1.html")
+    assert ("https://me.tistory.com/manage/posts/?searchType=title&searchKeyword="
+            "%EB%85%B8%EB%8F%99%C2%B7%EC%9E%91%EC%97%85%3A%20%EC%82%B6%20%26%20%EC%A1%B0%EA%B1%B4") in tistory
+    naver = pb.build_instructions(_task("naver"), tmp_path / "j1.html")
+    for text in (tistory, naver):
+        assert text.index("0. ") < text.index("1. ")
+        assert '"existing": true' in text and "비공개 글까지" in text
+        assert "확인하지 못했으면 등록하지 않고" in text
+    # 커뮤니티 글에는 제목이 없다 — 블로그용 단계를 넣지 않는다
+    assert '"existing": true' not in pb.build_instructions(_task("youtube-community", "youtube-post"), tmp_path / "j1.txt")
+
+
+def test_existing_post_is_done_even_when_public():
+    """이미 있던 글은 사람이 공개로 바꿨을 수 있다 — 새로 공개 게시한 사고로 보지 않고 그 주소로 마친다."""
+    def report(payload):
+        return lambda **kw: kw["parse"](f"<publish_result>{payload}</publish_result>")
+    r = pb.publish(_task("tistory"), runner=report(
+        '{"ok": true, "existing": true, "url": "https://me.tistory.com/9", "visibility": "public", "body_chars": 20}'))
+    assert r == {"status": "done", "url": "https://me.tistory.com/9"}
+    # 있던 글의 본문이 비었으면 여전히 사람이 채워야 한다
+    r = pb.publish(_long_task(), runner=report(
+        '{"ok": true, "existing": true, "url": "https://me.tistory.com/9", "visibility": "private", "body_chars": 0}'))
+    assert r["status"] == "failed" and "새로 올리지 말고" in r["error"]
+    # 주소 없는 "이미 있음" 은 확인할 길이 없으니 믿지 않는다
+    r = pb.publish(_task("tistory"), runner=report('{"ok": true, "existing": true, "visibility": "private", "body_chars": 20}'))
+    assert r["status"] == "failed" and "주소" in r["error"]
